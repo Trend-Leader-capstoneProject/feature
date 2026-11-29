@@ -3,10 +3,11 @@
 import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
+from app.trend_collection import searchapi_official_reader as reader_module
 from app.trend_collection.freshness_policy import validate_snapshot_freshness
 from app.trend_collection.searchapi_discovery import official_search_query
 from app.trend_collection.searchapi_interest import (
@@ -173,3 +174,59 @@ def test_disappeared_or_expired_observation_never_reads_official_page():
         writer.verify(preview, NOW + timedelta(minutes=11))
     client.trending_now.assert_not_called()
     fetch.assert_not_called()
+
+
+@pytest.mark.parametrize("ip", [
+    "127.0.0.1", "192.168.1.1", "169.254.169.254", "224.0.0.1",
+    "::1", "fe80::1", "::ffff:127.0.0.1",
+])
+def test_transport_rejects_non_public_or_special_dns(monkeypatch, ip):
+    dns = Mock(return_value=[(0, 0, 0, "", (ip, 443))])
+    connect = Mock()
+    monkeypatch.setattr(reader_module.socket, "getaddrinfo", dns)
+    monkeypatch.setattr(reader_module.socket, "create_connection", connect)
+    assert OfficialContentReader().read(URL) is None
+    dns.assert_called_once()
+    connect.assert_not_called()
+
+
+@pytest.mark.parametrize("status,encoding,media,body,expected", [
+    (200, "identity", "text/html; charset=utf-8", page(), page()),
+    (302, "identity", "text/html", page(), None),
+    (200, "gzip", "text/html", page(), None),
+    (200, "identity", "application/json", page(), None),
+    (200, "identity", "text/html", b"x" * 512001, None),
+])
+def test_transport_pins_ip_and_validates_response(
+    monkeypatch, status, encoding, media, body, expected,
+):
+    dns = Mock(return_value=[(0, 0, 0, "", ("8.8.8.8", 443))])
+    connect = MagicMock()
+    context = MagicMock()
+    http = MagicMock()
+    response = http.getresponse.return_value.__enter__.return_value
+    response.status = status
+    response.getheader.side_effect = lambda name, default="": {
+        "Content-Encoding": encoding, "Content-Type": media,
+    }.get(name, default)
+    response.read.return_value = body
+    monkeypatch.setattr(reader_module.socket, "getaddrinfo", dns)
+    monkeypatch.setattr(reader_module.socket, "create_connection", connect)
+    monkeypatch.setattr(reader_module.ssl, "create_default_context", lambda: context)
+    monkeypatch.setattr(
+        reader_module.http.client, "HTTPSConnection", lambda *a, **k: http,
+    )
+    assert OfficialContentReader().read(URL) == expected
+    dns.assert_called_once()
+    connect.assert_called_once_with(("8.8.8.8", 443), reader_module.TIMEOUT)
+    context.wrap_socket.assert_called_once_with(
+        connect.return_value.__enter__.return_value,
+        server_hostname="www.cjenm.com",
+    )
+    http.request.assert_called_once()
+    assert http.request.call_args.args == ("GET", "/ko/featured-contents/unknown-work/")
+    if status != 200 or encoding != "identity" or not media.startswith("text/html"):
+        response.read.assert_not_called()
+    else:
+        response.read.assert_called_once_with(reader_module.MAX_HTML_BYTES + 1)
+    http.close.assert_called_once()
