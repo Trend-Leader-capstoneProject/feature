@@ -42,7 +42,7 @@ BLOCKED = frozenset(
     "사생활 논란 사건 사고 사망 범죄 정치 질병 치료 폭로 열애 이혼 성인".split()
 )
 CATALOG_PAIRS = frozenset(RULES) | {("ENTERTAINMENT", "연예인·스타")}
-CONTEXTUAL_VERSION = "interest-rules-3"
+CONTEXTUAL_VERSION = "interest-rules-4"
 # Explicit product types only; no work titles or ambiguous scent terms.
 CONTEXTUAL_ANCHORS = {
     "러닝화": ("FASHION", "신발"),
@@ -50,6 +50,7 @@ CONTEXTUAL_ANCHORS = {
     "립틴트": ("BEAUTY", "메이크업"),
     "선크림": ("BEAUTY", "스킨케어"),
     "초콜릿": ("FOOD", "식품·음료"),
+    "오드퍼퓸": ("BEAUTY", "향수"),
 }
 CONTEXTUAL_BLOCKED = frozenset(
     "가짜 없는 아닌 고향 대한 의미 뜻 부작용 위험 리콜 유해 알레르기 "

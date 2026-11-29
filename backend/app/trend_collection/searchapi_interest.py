@@ -12,6 +12,15 @@ from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 
 from app.external_trends.normalizer import normalize_title
+from app.trend_collection.interest_evidence import (
+    EVIDENCE_CONTRACT_VERSION,
+    SELECTION_VERSION,
+    EvidenceBinding,
+    EvidenceMatch,
+    EvidenceRequest,
+    EvidenceResolver,
+    pending_index,
+)
 from app.trend_collection.publication_policy import (
     POLICY_VERSION,
     PROFILE,
@@ -25,6 +34,7 @@ from app.trend_collection.searchapi_discovery import (
 )
 from app.trend_collection.searchapi_interest_classifier import (
     BLOCKED,
+    CATALOG_PAIRS,
     CONTEXTUAL_ANCHORS,
     CONTEXTUAL_BLOCKED,
     CONTEXTUAL_MARKER,
@@ -62,6 +72,7 @@ SCOPE = INTEREST_SCOPE
 # Not registered or accepted by the production role/profile boundary.
 OFFICIAL_SCOPE = "SEARCHAPI_KR_INTEREST_OFFICIAL_V1"
 CONTEXTUAL_SCOPE = "SEARCHAPI_KR_INTEREST_CONTEXTUAL_V1"
+EVIDENCE_SCOPE = "SEARCHAPI_KR_INTEREST_EVIDENCE_V1"
 SOURCE_URL = "https://trends.google.com/trending?geo=KR&hl=ko&hours=24"
 WINDOW = timedelta(hours=24)
 PREVIEW_WINDOW = timedelta(minutes=10)
@@ -107,6 +118,13 @@ class ContextualInterestSnapshot(InterestSnapshot):
 
 
 @dataclass(frozen=True, slots=True)
+class EvidenceInterestSnapshot(InterestSnapshot):
+    """Staging-only type; existing freshness/Writer rejects it."""
+
+    classification_evidence: EvidenceMatch | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class OfficialInterestSnapshot(InterestSnapshot):
     """Staging-only type; existing freshness/Writer rejects it."""
 
@@ -127,6 +145,27 @@ def _case_key(query: str) -> str:
     return _digest(["KR", title.normalized_title])
 
 
+def _valid_evidence_binding(binding: object) -> bool:
+    if type(binding) is not EvidenceBinding:
+        return False
+    if any(
+        type(value) is not str or re.fullmatch(r"[a-zA-Z0-9._:-]{1,100}", value)
+        is None for value in (binding.source_id, binding.policy_version)
+    ):
+        return False
+    pairs = binding.category_pairs
+    return (
+        type(pairs) is tuple and bool(pairs)
+        and all(
+            type(pair) is tuple and len(pair) == 2
+            and all(type(value) is str for value in pair)
+            and pair in CATALOG_PAIRS and pair[1] != "기타"
+            for pair in pairs
+        )
+        and tuple(sorted(set(pairs))) == pairs
+    )
+
+
 class SearchInterestAdapter:
     """Interest observations only; legacy catalog or approved hybrid policy."""
 
@@ -137,6 +176,7 @@ class SearchInterestAdapter:
         allow_missing_news_token: bool = False, hybrid: bool = False,
         official_reader: OfficialContentReader | None = None,
         contextual: bool = False,
+        evidence_resolver: EvidenceResolver | None = None,
     ):
         if not callable(getattr(client, "trending_now", None)):
             raise SupplyBlocked("INTEREST_CLIENT_REQUIRED")
@@ -155,6 +195,18 @@ class SearchInterestAdapter:
         self._contextual = contextual
         if contextual:
             self.scope = CONTEXTUAL_SCOPE
+        self._evidence_resolver = evidence_resolver
+        self._evidence_binding: EvidenceBinding | None = None
+        if evidence_resolver is not None:
+            if not contextual or official_reader is not None:
+                raise SupplyBlocked("EVIDENCE_SCOPE_INVALID")
+            binding = getattr(evidence_resolver, "binding", None)
+            if not _valid_evidence_binding(binding) or not callable(
+                getattr(evidence_resolver, "resolve", None)
+            ):
+                raise SupplyBlocked("EVIDENCE_BINDING_INVALID")
+            self._evidence_binding = binding
+            self.scope = EVIDENCE_SCOPE
         self._official_reader = official_reader
         self._allow_missing_news_token = allow_missing_news_token or hybrid
         self.diagnostics: dict[str, int] = {}
@@ -175,6 +227,11 @@ class SearchInterestAdapter:
             "rules": sorted((list(pair), terms) for pair, terms in RULES.items()),
             "modifiers": sorted(MODIFIERS),
             "blocked": sorted(BLOCKED),
+            **({
+                "evidence_contract": EVIDENCE_CONTRACT_VERSION,
+                "selection_version": SELECTION_VERSION,
+                "evidence_binding": asdict(self._evidence_binding),
+            } if self._evidence_binding is not None else {}),
             **({
                 "contextual_anchors": CONTEXTUAL_ANCHORS,
                 "contextual_blocked": sorted(CONTEXTUAL_BLOCKED),
@@ -204,9 +261,40 @@ class SearchInterestAdapter:
             and timedelta(0) <= now - lead.started_at_utc <= WINDOW
         )
 
+    def _evidence_request(self, lead: TrendingLead) -> EvidenceRequest | None:
+        if self._evidence_binding is None or not self._classify(lead).needs_evidence:
+            return None
+        pairs = tuple(
+            pair for pair in self._evidence_binding.category_pairs
+            if pair[0] in lead.possible_root_codes
+        )
+        return EvidenceRequest(lead.query, pairs) if pairs else None
+
+    def _resolve_evidence(self, lead: TrendingLead) -> EvidenceMatch | None:
+        request = self._evidence_request(lead)
+        if request is None:
+            return None
+        resolver = self._evidence_resolver
+        if resolver is None or resolver.binding != self._evidence_binding:
+            raise SupplyBlocked("EVIDENCE_BINDING_CHANGED")
+        result = resolver.resolve(request)
+        if result is None:
+            return None
+        if (
+            type(result) is not EvidenceMatch
+            or type(result.query) is not str or result.query != request.query
+            or type(result.parent_code) is not str
+            or type(result.child_name) is not str
+            or (result.parent_code, result.child_name) not in request.category_pairs
+            or type(result.evidence_ref) is not str
+            or re.fullmatch(r"[a-f0-9]{64}", result.evidence_ref) is None
+        ):
+            raise SupplyBlocked("EVIDENCE_RESULT_INVALID")
+        return result
+
     def _preview(
         self, lead: TrendingLead, observed: datetime,
-        evidence: OfficialContentEvidence | None = None,
+        evidence: OfficialContentEvidence | EvidenceMatch | None = None,
     ) -> dict:
         preview = {
             "source_id": SOURCE_ID,
@@ -228,6 +316,16 @@ class SearchInterestAdapter:
                     "parent_code": evidence.parent_code,
                     "child_name": evidence.child_name,
                     "method": "OFFICIAL_CONTENT",
+                    "reason_code": "ELIGIBLE",
+                    "rule_ids": [],
+                }
+        if self._evidence_resolver is not None:
+            preview["classification_evidence"] = asdict(evidence) if evidence else None
+            if evidence is not None:
+                preview["classification"] = {
+                    "parent_code": evidence.parent_code,
+                    "child_name": evidence.child_name,
+                    "method": "SOURCE_EVIDENCE",
                     "reason_code": "ELIGIBLE",
                     "rule_ids": [],
                 }
@@ -262,7 +360,14 @@ class SearchInterestAdapter:
         url = next((url for url in links if _detail_url(url)), None)
         return self._read_evidence(lead, url) if url is not None else None
 
-    def collect_preview(self, *, after_case_key=None) -> dict | None:
+    def collect_preview(
+        self, *, after_case_key=None, opportunity: int | None = None,
+    ) -> dict | None:
+        if self._evidence_resolver is not None:
+            if type(opportunity) is not int or opportunity < 1:
+                raise SupplyBlocked("INVALID_INTEREST_OPPORTUNITY")
+        elif opportunity is not None:
+            raise SupplyBlocked("EVIDENCE_SCOPE_INVALID")
         if after_case_key is not None and (
             not self._hybrid or not isinstance(after_case_key, str)
             or re.fullmatch(r"[a-f0-9]{64}", after_case_key) is None
@@ -288,12 +393,28 @@ class SearchInterestAdapter:
             counts[decision.method if decision.eligible else decision.reason_code] += 1
             if decision.eligible:
                 eligible.append(lead)
-            elif (
-                decision.needs_evidence
-                and "ENTERTAINMENT" in lead.possible_root_codes
+            elif decision.needs_evidence and (
+                self._evidence_request(lead) is not None
+                if self._evidence_resolver is not None
+                else "ENTERTAINMENT" in lead.possible_root_codes
             ):
                 pending.append(lead)
         self.diagnostics = {"examined": len(leads), "eligible": len(eligible), **counts}
+        if self._evidence_resolver is not None:
+            index = pending_index(
+                opportunity, direct=bool(eligible), count=len(pending),
+            )
+            if index is not None:
+                self.diagnostics["EVIDENCE_ATTEMPT"] = 1
+                lead = pending[index]
+                evidence = self._resolve_evidence(lead)
+                if evidence is not None:
+                    self.diagnostics["eligible"] += 1
+                    self.diagnostics["SOURCE_EVIDENCE"] = 1
+                    return self._preview(lead, now, evidence)
+                self.diagnostics["EVIDENCE_MISS"] = 1
+            if not eligible:
+                return None
         if not eligible:
             if self._official_reader is None or not pending:
                 return None
@@ -331,7 +452,7 @@ class SearchInterestAdapter:
 
     def _verified_lead(
         self, preview: dict, now: datetime,
-    ) -> tuple[TrendingLead, OfficialContentEvidence | None]:
+    ) -> tuple[TrendingLead, OfficialContentEvidence | EvidenceMatch | None]:
         now = _clock(now)
         keys = {
             "source_id", "scope", "case_key", "query",
@@ -341,6 +462,8 @@ class SearchInterestAdapter:
             keys |= {"classification", "classification_policy_ref"}
         if self._official_reader is not None:
             keys.add("official_evidence")
+        if self._evidence_resolver is not None:
+            keys.add("classification_evidence")
         if (
             type(preview) is not dict or set(preview) != keys
             or preview["source_id"] != SOURCE_ID or preview["scope"] != self.scope
@@ -366,6 +489,22 @@ class SearchInterestAdapter:
             or re.fullmatch(r"[a-f0-9]{64}", claimed["evidence_ref"]) is None
         ):
             raise SupplyBlocked("INTEREST_PREVIEW_INVALID")
+        source_claim = preview.get("classification_evidence")
+        if source_claim is not None and (
+            self._evidence_binding is None
+            or type(source_claim) is not dict
+            or set(source_claim) != {
+                "query", "parent_code", "child_name", "evidence_ref",
+            }
+            or source_claim["query"] != preview["query"]
+            or type(source_claim["parent_code"]) is not str
+            or type(source_claim["child_name"]) is not str
+            or (source_claim["parent_code"], source_claim["child_name"])
+            not in self._evidence_binding.category_pairs
+            or type(source_claim["evidence_ref"]) is not str
+            or re.fullmatch(r"[a-f0-9]{64}", source_claim["evidence_ref"]) is None
+        ):
+            raise SupplyBlocked("INTEREST_PREVIEW_INVALID")
         observed = utc(preview["observed_at_utc"])
         started = utc(preview["started_at_utc"])
         if (
@@ -388,6 +527,13 @@ class SearchInterestAdapter:
                 or not timedelta(0) <= now - lead.started_at_utc <= WINDOW
             ):
                 continue
+            if source_claim is not None:
+                evidence = self._resolve_evidence(lead)
+                if evidence is not None and self._preview(
+                    lead, observed, evidence,
+                ) == preview:
+                    return lead, evidence
+                raise SupplyBlocked("INTEREST_CLASSIFICATION_UNCONFIRMED")
             if claimed is not None:
                 evidence = self._read_evidence(lead, claimed["source_url"])
                 if evidence is not None and self._preview(
@@ -401,13 +547,18 @@ class SearchInterestAdapter:
 
     def _snapshot(
         self, lead: TrendingLead, now: datetime,
-        evidence: OfficialContentEvidence | None = None,
+        evidence: OfficialContentEvidence | EvidenceMatch | None = None,
     ) -> InterestSnapshot:
         title = normalize_title(lead.query)
         if title is None:
             raise SupplyBlocked("INTEREST_TOPIC_INVALID")
         if evidence is not None:
-            if self._official_reader is None:
+            if (
+                type(evidence) is EvidenceMatch and self._evidence_resolver is None
+                or type(evidence) is OfficialContentEvidence
+                and self._official_reader is None
+                or type(evidence) not in (EvidenceMatch, OfficialContentEvidence)
+            ):
                 raise SupplyBlocked("INTEREST_CLASSIFICATION_UNCONFIRMED")
             parent, child = evidence.parent_code, evidence.child_name
         elif self._hybrid:
@@ -434,7 +585,11 @@ class SearchInterestAdapter:
                 "category": [parent, child],
                 **(
                     {"official_evidence_ref": evidence.evidence_ref}
-                    if evidence is not None else {}
+                    if type(evidence) is OfficialContentEvidence else {}
+                ),
+                **(
+                    {"classification_evidence_ref": evidence.evidence_ref}
+                    if type(evidence) is EvidenceMatch else {}
                 ),
             }),
             title=title.display_title,
@@ -461,6 +616,14 @@ class SearchInterestAdapter:
                     for field in fields(snapshot)
                 },
                 official_evidence=evidence,
+            )
+        if self._evidence_resolver is not None:
+            return EvidenceInterestSnapshot(
+                **{
+                    field.name: getattr(snapshot, field.name)
+                    for field in fields(snapshot)
+                },
+                classification_evidence=evidence,
             )
         if self._contextual:
             return ContextualInterestSnapshot(
