@@ -274,9 +274,10 @@ def test_classification_audit_uses_one_request_and_separates_ended_records():
     assert report["requests_executed"] == 1
     assert report["publication_authorization"] == "NONE"
     assert report["catalog_evaluated"] is False
-    assert report["parser_counts"]["INVALID_RECORD"] == 6
+    assert report["parser_counts"]["INVALID_RECORD"] == 5
+    assert report["parser_counts"]["INACTIVE_TREND"] == 1
     assert report["invalid_record_first_reason"] == {
-        "STATE_MISSING_WITH_VALID_END": 1, "INVALID_CATEGORIES": 1,
+        "INVALID_CATEGORIES": 1,
         "INVALID_START_DATE": 1, "INVALID_QUERY": 1,
         "STATE_MISSING_OR_INVALID": 1, "NOT_OBJECT": 1,
     }
@@ -286,6 +287,9 @@ def test_classification_audit_uses_one_request_and_separates_ended_records():
     }
     assert [row["query"] for row in report["local_review_only"]] == [
         "작품2", "영화",
+    ]
+    assert [row["rule_only_method"] for row in report["local_review_only"]] == [
+        "NEEDS_EVIDENCE", "RULE_EXACT",
     ]
     assert "private-token" not in str(report)
     assert "사생활 논란" not in str(report)
