@@ -56,9 +56,18 @@ class ClassificationDecision:
     def eligible(self) -> bool:
         return self.parent_code is not None and self.child_name is not None
 
+    @property
+    def needs_evidence(self) -> bool:
+        return self.method == "NEEDS_EVIDENCE"
+
 
 def _reject(reason: str) -> ClassificationDecision:
     return ClassificationDecision(None, None, "REJECTED", reason)
+
+
+def _needs_evidence() -> ClassificationDecision:
+    # Unresolved subjects are not publishable, even with a single root hint.
+    return ClassificationDecision(None, None, "NEEDS_EVIDENCE", "NO_MATCHING_RULE")
 
 
 def classify(
@@ -80,13 +89,13 @@ def classify(
     words = set(query.split())
     vocabulary = set().union(*(set(value.split()) for value in RULES.values()))
     if not words or not words <= vocabulary | MODIFIERS:
-        return _reject("NO_MATCHING_RULE")
+        return _needs_evidence()
     matches = {
         pair for pair, value in RULES.items()
         if words.intersection(value.split())
     }
     if not matches:
-        return _reject("NO_MATCHING_RULE")
+        return _needs_evidence()
     specific = {pair for pair in matches if pair[1] != "기타"}
     candidates = specific or matches
     # An explicit film context disambiguates the homonym.
