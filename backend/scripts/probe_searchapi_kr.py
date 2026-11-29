@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections import Counter
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from getpass import getpass
@@ -18,11 +19,14 @@ from app.trend_collection.searchapi_client import SearchApiClient, SearchApiClie
 from app.trend_collection.searchapi_discovery import (
     SearchApiDiscoveryError,
     TrendingLead,
+    _clean_text,
+    _timestamp,
     parse_official_search_links,
     parse_related_news,
     parse_trending_now,
     summarize_trend_response,
 )
+from app.trend_collection.searchapi_interest_classifier import classify
 
 _ROOT_PRIORITY = ("FOOD", "ENTERTAINMENT", "FASHION", "BEAUTY", "GAME", "IT_DIGITAL")
 MAX_NEWS_QUERIES = 2
@@ -154,6 +158,67 @@ def collect_official_report(
     return report
 
 
+def collect_classification_audit(client: SearchApiClient, *, now: datetime) -> dict:
+    """One read-only request; no operational catalog or raw response output."""
+    raw = client.trending_now()
+    counts = Counter()
+    leads = parse_trending_now(
+        raw, now=now, allow_missing_news_token=True,
+        interest_only=True, diagnostics=counts,
+    )
+    fields = Counter()
+    for row in raw["trends"]:
+        if not isinstance(row, dict):
+            fields["NOT_OBJECT"] += 1
+            continue
+        state = row.get("is_active")
+        if type(state) is not bool:
+            ended = _timestamp(row.get("end_date"), now)
+            started = _timestamp(row.get("start_date"), now)
+            if ("is_active" not in row and ended is not None
+                    and started is not None and started <= ended <= now):
+                fields["STATE_MISSING_WITH_VALID_END"] += 1
+            else:
+                fields["STATE_MISSING_OR_INVALID"] += 1
+            continue
+        if _clean_text(row.get("query"), limit=255) is None:
+            fields["INVALID_QUERY"] += 1
+        elif _timestamp(row.get("start_date"), now) is None:
+            fields["INVALID_START_DATE"] += 1
+        elif (not isinstance(row.get("categories"), list)
+              or not row["categories"]
+              or any(not isinstance(x, str) for x in row["categories"])):
+            fields["INVALID_CATEGORIES"] += 1
+    # Deliberately exclude catalog matches: assess the rule-only behavior.
+    decisions = Counter()
+    rows = []
+    for lead in leads:
+        decision = classify(lead, {})
+        decisions[decision.method if decision.eligible else decision.reason_code] += 1
+        if decision.reason_code == "TOPIC_ELIGIBILITY_UNCONFIRMED":
+            continue
+        rows.append({
+            "query": lead.query,
+            "possible_root_codes": sorted(lead.possible_root_codes),
+            "rule_only_reason": decision.reason_code,
+            "rule_only_category": (
+                [decision.parent_code, decision.child_name]
+                if decision.eligible else None
+            ),
+        })
+    return {
+        "status": "READ_ONLY_DISCOVERY",
+        "publication_authorization": "NONE",
+        "mode": "CLASSIFICATION_AUDIT",
+        "requests_executed": 1,
+        "parser_counts": dict(counts),
+        "invalid_record_first_reason": dict(fields),
+        "rule_only_counts": dict(decisions),
+        "catalog_evaluated": False,
+        "local_review_only": rows,
+    }
+
+
 def collect_content_report(client: SearchApiClient, *, topic: str) -> dict:
     """One Google request for a manually selected non-sensitive product/work."""
     links = parse_official_search_links(
@@ -201,6 +266,10 @@ def main(argv: list[str] | None = None) -> int:
         "--content-topic",
         help="One Google request for a reviewed product/work topic, no News calls",
     )
+    mode.add_argument(
+        "--classification-audit", action="store_true",
+        help="One Trending request; local rule and parser diagnosis, no News",
+    )
     args = parser.parse_args(argv)
     if not args.live:
         parser.error("live requests are opt-in: pass --live")
@@ -212,7 +281,9 @@ def main(argv: list[str] | None = None) -> int:
         client = SearchApiClient(key)
         del key
         now = datetime.now(timezone.utc)
-        if args.content_topic is not None:
+        if args.classification_audit:
+            report = collect_classification_audit(client, now=now)
+        elif args.content_topic is not None:
             report = collect_content_report(client, topic=args.content_topic)
         elif args.official_source:
             report = collect_official_report(
