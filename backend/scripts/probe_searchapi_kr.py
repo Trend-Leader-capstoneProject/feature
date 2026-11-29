@@ -19,8 +19,6 @@ from app.trend_collection.searchapi_client import SearchApiClient, SearchApiClie
 from app.trend_collection.searchapi_discovery import (
     SearchApiDiscoveryError,
     TrendingLead,
-    _clean_text,
-    _timestamp,
     parse_official_search_links,
     parse_related_news,
     parse_trending_now,
@@ -162,33 +160,12 @@ def collect_classification_audit(client: SearchApiClient, *, now: datetime) -> d
     """One read-only request; no operational catalog or raw response output."""
     raw = client.trending_now()
     counts = Counter()
+    fields = Counter()
     leads = parse_trending_now(
         raw, now=now, allow_missing_news_token=True,
         interest_only=True, diagnostics=counts,
+        invalid_record_first_reason=fields,
     )
-    fields = Counter()
-    for row in raw["trends"]:
-        if not isinstance(row, dict):
-            fields["NOT_OBJECT"] += 1
-            continue
-        state = row.get("is_active")
-        if type(state) is not bool:
-            ended = _timestamp(row.get("end_date"), now)
-            started = _timestamp(row.get("start_date"), now)
-            if ("is_active" not in row and ended is not None
-                    and started is not None and started <= ended <= now):
-                fields["STATE_MISSING_WITH_VALID_END"] += 1
-            else:
-                fields["STATE_MISSING_OR_INVALID"] += 1
-            continue
-        if _clean_text(row.get("query"), limit=255) is None:
-            fields["INVALID_QUERY"] += 1
-        elif _timestamp(row.get("start_date"), now) is None:
-            fields["INVALID_START_DATE"] += 1
-        elif (not isinstance(row.get("categories"), list)
-              or not row["categories"]
-              or any(not isinstance(x, str) for x in row["categories"])):
-            fields["INVALID_CATEGORIES"] += 1
     # Deliberately exclude catalog matches: assess the rule-only behavior.
     decisions = Counter()
     rows = []
@@ -201,6 +178,7 @@ def collect_classification_audit(client: SearchApiClient, *, now: datetime) -> d
             "query": lead.query,
             "possible_root_codes": sorted(lead.possible_root_codes),
             "rule_only_reason": decision.reason_code,
+            "rule_only_method": decision.method,
             "rule_only_category": (
                 [decision.parent_code, decision.child_name]
                 if decision.eligible else None
