@@ -7,7 +7,7 @@ Collector and Writer must have independently bound clients and catalogs.
 import re
 from collections import Counter
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 
@@ -18,7 +18,9 @@ from app.trend_collection.publication_policy import (
     _digest,
 )
 from app.trend_collection.searchapi_discovery import (
+    SearchApiDiscoveryError,
     TrendingLead,
+    parse_official_search_links,
     parse_trending_now,
 )
 from app.trend_collection.searchapi_interest_classifier import (
@@ -28,6 +30,13 @@ from app.trend_collection.searchapi_interest_classifier import (
     VERSION as CLASSIFIER_VERSION,
     classify,
 )
+from app.trend_collection.searchapi_official_content import (
+    EVIDENCE_VERSION,
+    OfficialContentEvidence,
+    _detail_url,
+    classify_official_content,
+)
+from app.trend_collection.searchapi_official_reader import OfficialContentReader
 from app.trend_collection.searchapi_related_articles import (
     ArticleLinkRule,
     RelatedArticle,
@@ -44,6 +53,8 @@ from app.trend_collection.supply_adapter import (
 
 SOURCE_ID = INTEREST_SOURCE_ID
 SCOPE = INTEREST_SCOPE
+# Not registered or accepted by the production role/profile boundary.
+OFFICIAL_SCOPE = "SEARCHAPI_KR_INTEREST_OFFICIAL_V1"
 SOURCE_URL = "https://trends.google.com/trending?geo=KR&hl=ko&hours=24"
 WINDOW = timedelta(hours=24)
 PREVIEW_WINDOW = timedelta(minutes=10)
@@ -83,6 +94,13 @@ class InterestSnapshot:
         return _digest(payload)
 
 
+@dataclass(frozen=True, slots=True)
+class OfficialInterestSnapshot(InterestSnapshot):
+    """Staging-only type; existing freshness/Writer rejects it."""
+
+    official_evidence: OfficialContentEvidence | None = None
+
+
 def _clock(now: datetime) -> datetime:
     if not isinstance(now, datetime) or now.utcoffset() is None:
         raise SupplyBlocked("INTEREST_CLOCK_INVALID")
@@ -105,6 +123,7 @@ class SearchInterestAdapter:
     def __init__(
         self, client, *, topics: Mapping[str, tuple[str, str]], clock=None,
         allow_missing_news_token: bool = False, hybrid: bool = False,
+        official_reader: OfficialContentReader | None = None,
     ):
         if not callable(getattr(client, "trending_now", None)):
             raise SupplyBlocked("INTEREST_CLIENT_REQUIRED")
@@ -112,6 +131,11 @@ class SearchInterestAdapter:
         self._topics = dict(topics)
         self._hybrid = hybrid
         self.scope = INTEREST_HYBRID_SCOPE if hybrid else SCOPE
+        if official_reader is not None:
+            if not hybrid or type(official_reader) is not OfficialContentReader:
+                raise SupplyBlocked("OFFICIAL_READER_SCOPE_INVALID")
+            self.scope = OFFICIAL_SCOPE
+        self._official_reader = official_reader
         self._allow_missing_news_token = allow_missing_news_token or hybrid
         self.diagnostics: dict[str, int] = {}
         self._clock = clock or (lambda: datetime.now(timezone.utc))
@@ -131,6 +155,10 @@ class SearchInterestAdapter:
             "rules": sorted((list(pair), terms) for pair, terms in RULES.items()),
             "modifiers": sorted(MODIFIERS),
             "blocked": sorted(BLOCKED),
+            **(
+                {"official_evidence_version": EVIDENCE_VERSION}
+                if official_reader is not None else {}
+            ),
         }) if hybrid else None
 
     def _eligible(self, lead: TrendingLead, now: datetime) -> bool:
@@ -147,7 +175,10 @@ class SearchInterestAdapter:
             and timedelta(0) <= now - lead.started_at_utc <= WINDOW
         )
 
-    def _preview(self, lead: TrendingLead, observed: datetime) -> dict:
+    def _preview(
+        self, lead: TrendingLead, observed: datetime,
+        evidence: OfficialContentEvidence | None = None,
+    ) -> dict:
         preview = {
             "source_id": SOURCE_ID,
             "scope": self.scope,
@@ -161,7 +192,46 @@ class SearchInterestAdapter:
             preview["classification"] = asdict(decision)
             preview["classification"]["rule_ids"] = list(decision.rule_ids)
             preview["classification_policy_ref"] = self._policy_ref
+        if self._official_reader is not None:
+            preview["official_evidence"] = asdict(evidence) if evidence else None
+            if evidence is not None:
+                preview["classification"] = {
+                    "parent_code": evidence.parent_code,
+                    "child_name": evidence.child_name,
+                    "method": "OFFICIAL_CONTENT",
+                    "reason_code": "ELIGIBLE",
+                    "rule_ids": [],
+                }
         return preview
+
+    def _read_evidence(
+        self, lead: TrendingLead, url: str,
+    ) -> OfficialContentEvidence | None:
+        if self._official_reader is None or not _detail_url(url):
+            return None
+        if not classify(lead, self._topics).needs_evidence:
+            return None
+        if "ENTERTAINMENT" not in lead.possible_root_codes:
+            return None
+        html = self._official_reader.read(url)
+        if html is None:
+            return None
+        return classify_official_content(
+            lead, self._topics, source_url=url, html=html,
+        )
+
+    def _discover_evidence(
+        self, lead: TrendingLead,
+    ) -> OfficialContentEvidence | None:
+        try:
+            links = parse_official_search_links(
+                self._client.official_search(lead.query, content_page=True),
+                topic=lead.query, content_page=True,
+            )
+        except SearchApiDiscoveryError:
+            return None
+        url = next((url for url in links if _detail_url(url)), None)
+        return self._read_evidence(lead, url) if url is not None else None
 
     def collect_preview(self, *, after_case_key=None) -> dict | None:
         if after_case_key is not None and (
@@ -183,14 +253,30 @@ class SearchInterestAdapter:
                     return self._preview(lead, now)
             return None
         eligible = []
+        pending = []
         for lead in leads:
             decision = classify(lead, self._topics)
             counts[decision.method if decision.eligible else decision.reason_code] += 1
             if decision.eligible:
                 eligible.append(lead)
+            elif (
+                decision.needs_evidence
+                and "ENTERTAINMENT" in lead.possible_root_codes
+            ):
+                pending.append(lead)
         self.diagnostics = {"examined": len(leads), "eligible": len(eligible), **counts}
         if not eligible:
-            return None
+            if self._official_reader is None or not pending:
+                return None
+            # One candidate per cycle; avoid a permanently stuck first miss.
+            # This is a selection heuristic, not evidence or a posting rule.
+            lead = pending[int(now.timestamp()) // 21600 % len(pending)]
+            evidence = self._discover_evidence(lead)
+            if evidence is None:
+                return None
+            self.diagnostics["eligible"] = 1
+            self.diagnostics["OFFICIAL_CONTENT"] = 1
+            return self._preview(lead, now, evidence)
         index = next((
             i + 1 for i, lead in enumerate(eligible)
             if _case_key(lead.query) == after_case_key
@@ -199,7 +285,8 @@ class SearchInterestAdapter:
 
     def verify(self, preview: dict, now: datetime) -> InterestSnapshot:
         now = _clock(now)
-        return self._snapshot(self._verified_lead(preview, now), now)
+        lead, evidence = self._verified_lead(preview, now)
+        return self._snapshot(lead, now, evidence)
 
     def verify_with_news(
         self, preview: dict, now: datetime, *, rules: tuple[ArticleLinkRule, ...],
@@ -208,12 +295,14 @@ class SearchInterestAdapter:
         if self._hybrid:
             raise SupplyBlocked("ARTICLE_SCOPE_NOT_APPROVED")
         now = _clock(now)
-        lead = self._verified_lead(preview, now)
-        snapshot = self._snapshot(lead, now)
+        lead, evidence = self._verified_lead(preview, now)
+        snapshot = self._snapshot(lead, now, evidence)
         news = fetch_related_articles(self._client, lead=lead, now=now, rules=rules)
         return replace(snapshot, related_articles=news.articles), news
 
-    def _verified_lead(self, preview: dict, now: datetime) -> TrendingLead:
+    def _verified_lead(
+        self, preview: dict, now: datetime,
+    ) -> tuple[TrendingLead, OfficialContentEvidence | None]:
         now = _clock(now)
         keys = {
             "source_id", "scope", "case_key", "query",
@@ -221,6 +310,8 @@ class SearchInterestAdapter:
         }
         if self._hybrid:
             keys |= {"classification", "classification_policy_ref"}
+        if self._official_reader is not None:
+            keys.add("official_evidence")
         if (
             type(preview) is not dict or set(preview) != keys
             or preview["source_id"] != SOURCE_ID or preview["scope"] != self.scope
@@ -231,6 +322,19 @@ class SearchInterestAdapter:
                 and preview["classification_policy_ref"] != self._policy_ref
             )
             or preview["case_key"] != _case_key(preview["query"])
+        ):
+            raise SupplyBlocked("INTEREST_PREVIEW_INVALID")
+        claimed = preview.get("official_evidence")
+        if claimed is not None and (
+            type(claimed) is not dict
+            or set(claimed) != {
+                "source_url", "parent_code", "child_name", "evidence_ref",
+            }
+            or not _detail_url(claimed["source_url"])
+            or claimed["parent_code"] != "ENTERTAINMENT"
+            or claimed["child_name"] not in ("드라마", "예능", "영화")
+            or not isinstance(claimed["evidence_ref"], str)
+            or re.fullmatch(r"[a-f0-9]{64}", claimed["evidence_ref"]) is None
         ):
             raise SupplyBlocked("INTEREST_PREVIEW_INVALID")
         observed = utc(preview["observed_at_utc"])
@@ -250,17 +354,34 @@ class SearchInterestAdapter:
         )
         for lead in leads:
             if (
-                self._eligible(lead, now)
-                and self._preview(lead, observed) == preview
+                lead.query != preview["query"] or lead.started_at_utc != started
+                or not lead.is_active
+                or not timedelta(0) <= now - lead.started_at_utc <= WINDOW
             ):
-                return lead
+                continue
+            if claimed is not None:
+                evidence = self._read_evidence(lead, claimed["source_url"])
+                if evidence is not None and self._preview(
+                    lead, observed, evidence,
+                ) == preview:
+                    return lead, evidence
+                raise SupplyBlocked("INTEREST_CLASSIFICATION_UNCONFIRMED")
+            if self._eligible(lead, now) and self._preview(lead, observed) == preview:
+                return lead, None
         raise SupplyBlocked("INTEREST_OBSERVATION_UNCONFIRMED")
 
-    def _snapshot(self, lead: TrendingLead, now: datetime) -> InterestSnapshot:
+    def _snapshot(
+        self, lead: TrendingLead, now: datetime,
+        evidence: OfficialContentEvidence | None = None,
+    ) -> InterestSnapshot:
         title = normalize_title(lead.query)
         if title is None:
             raise SupplyBlocked("INTEREST_TOPIC_INVALID")
-        if self._hybrid:
+        if evidence is not None:
+            if self._official_reader is None:
+                raise SupplyBlocked("INTEREST_CLASSIFICATION_UNCONFIRMED")
+            parent, child = evidence.parent_code, evidence.child_name
+        elif self._hybrid:
             decision = classify(lead, self._topics)
             if not decision.eligible:
                 raise SupplyBlocked("INTEREST_CLASSIFICATION_UNCONFIRMED")
@@ -268,7 +389,7 @@ class SearchInterestAdapter:
         else:
             parent, child = self._topics[lead.query]
         identity = "searchapi-interest:" + _case_key(lead.query)
-        return InterestSnapshot(
+        snapshot = InterestSnapshot(
             profile_id=PROFILE,
             policy_version=POLICY_VERSION,
             target="UNBOUND_OPERATIONAL",
@@ -282,6 +403,10 @@ class SearchInterestAdapter:
                 "started_at": lead.started_at_utc.isoformat(),
                 "observed_at": now.isoformat(),
                 "category": [parent, child],
+                **(
+                    {"official_evidence_ref": evidence.evidence_ref}
+                    if evidence is not None else {}
+                ),
             }),
             title=title.display_title,
             normalized_title=title.normalized_title,
@@ -299,3 +424,13 @@ class SearchInterestAdapter:
             started_at_utc=lead.started_at_utc.isoformat(),
             proposed_status="ACTIVE",
         )
+        if self._official_reader is not None:
+            # Never admit this experimental snapshot under an existing scope.
+            return OfficialInterestSnapshot(
+                **{
+                    field.name: getattr(snapshot, field.name)
+                    for field in fields(snapshot)
+                },
+                official_evidence=evidence,
+            )
+        return snapshot
