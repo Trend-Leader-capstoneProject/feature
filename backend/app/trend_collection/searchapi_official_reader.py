@@ -16,6 +16,8 @@ TIMEOUT = 5
 
 def _fetch_html(url: str) -> bytes | None:
     """Use one public resolved IP, with TLS authenticated to the original host."""
+    if not _detail_url(url):
+        return None
     parts = urlsplit(url)
     host = parts.hostname
     if host is None:
@@ -23,22 +25,24 @@ def _fetch_html(url: str) -> bytes | None:
     # Reject non-ASCII request targets rather than changing the evidence URL.
     if not parts.path.isascii() or any(ch.isspace() for ch in parts.path):
         return None
-    connection = http.client.HTTPSConnection(
-        host, timeout=TIMEOUT, context=ssl.create_default_context(),
-    )
+    context = ssl.create_default_context()
+    connection = http.client.HTTPSConnection(host, timeout=TIMEOUT, context=context)
     try:
         addresses = socket.getaddrinfo(
             host, 443, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP,
         )
         ips = [ipaddress.ip_address(row[4][0]) for row in addresses]
-        if not ips or any(not ip.is_global for ip in ips):
+        if not ips or any(
+            not ip.is_global or ip.is_multicast or ip.is_reserved
+            or ip.is_unspecified or ip.is_loopback or ip.is_link_local
+            or getattr(ip, "scope_id", None) is not None
+            for ip in ips
+        ):
             return None
         # Pin the connection to the checked numeric address. No proxy,
         # redirects, second DNS lookup of the host, or fallback requests.
         with socket.create_connection((str(ips[0]), 443), TIMEOUT) as raw:
-            with ssl.create_default_context().wrap_socket(
-                raw, server_hostname=host,
-            ) as secured:
+            with context.wrap_socket(raw, server_hostname=host) as secured:
                 connection.sock = secured
                 connection.request("GET", parts.path, headers={
                     "Accept": "text/html",
