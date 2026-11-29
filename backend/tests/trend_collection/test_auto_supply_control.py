@@ -624,3 +624,29 @@ def test_child_accepts_searchapi_empty_but_not_wrong_source(monkeypatch, source)
     assert control.run_child(101, 'collect', source_id=source)[0] == 0
     with pytest.raises(RuntimeError, match='CHILD_OUTCOME_UNKNOWN'):
         control.run_child(101, 'collect', source_id='igdb:visits')
+
+@pytest.mark.skipif(os.name != 'posix', reason='Linux durable state only')
+def test_combined_igdb_scope_preserves_diagnostics_and_cursor(tmp_path):
+    path = tmp_path / 'state.json'
+    profile = _profile('igdb:visits')
+    profile.sources[0].scope = 'IGDB_VISITS_FACTS_LINK_DIVERSITY_COVER_V1'
+    preview = {'candidate_identity': 'igdb-game:87622'}
+    envelope = {
+        'source_id': 'igdb:visits', 'preview': preview,
+        'diagnostics': {'examined': 20, 'eligible': 1, 'ROOT_OTHER': 1},
+    }
+    child = Mock(side_effect=[
+        (0, envelope),
+        (0, {'status': 'COMMITTED', 'candidate_identity': 'igdb-game:87622'}),
+    ])
+    result = cycle(profile, path, READY, child=child, clock=lambda: NOW)
+    assert child.call_args_list[1].args == (
+        102, 'write', {'source_id': 'igdb:visits', 'preview': preview},
+    )
+    assert result['diagnostics'] == envelope['diagnostics']
+    assert result['source_id'] == 'igdb:visits'
+    state = load_state(path, lambda p: json.loads(p.read_text()))
+    assert state['pending'] is False
+    assert state['igdb_last_game_id'] == 87622
+    assert state['last_completed_source_id'] == 'igdb:visits'
+    assert state['not_before'] == NOW + INTERVAL
