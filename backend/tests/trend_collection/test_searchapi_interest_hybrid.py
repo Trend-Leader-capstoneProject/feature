@@ -9,7 +9,9 @@ from unittest.mock import Mock
 
 import pytest
 
+from app.trend_collection.searchapi_discovery import TrendingLead
 from app.trend_collection.searchapi_interest import SearchInterestAdapter
+from app.trend_collection.searchapi_interest_classifier import classify
 from app.trend_collection.supply_adapter import SupplyBlocked
 from scripts import auto_supply_control as control, run_auto_supply as supply
 from scripts.auto_supply_control import INTEREST_SOURCE_ID, next_state
@@ -74,6 +76,37 @@ def test_independent_hybrid(query, hint, expected):
 def test_unconfirmed_candidates_excluded(query, hint):
     collector, _ = adapter([item(query, hint)])
     assert collector.collect_preview() is None
+
+
+@pytest.mark.parametrize("query", [
+    "100일의 거짓말", "1박 2일", "욕망의 덫", "어벤져스: 둠스데이",
+    "고향에 대한 향수", "미등록 작품 영화",
+])
+def test_unknown_subject_requires_evidence_not_publication(query):
+    lead = TrendingLead(query, NOW, "", frozenset({"ENTERTAINMENT"}))
+    decision = classify(lead, {})
+    assert decision.needs_evidence
+    assert decision.reason_code == "NO_MATCHING_RULE"
+    assert not decision.eligible
+    assert decision.parent_code is None
+    assert decision.child_name is None
+    collector, client = adapter([item(query, "entertainment")], topics={})
+    assert collector.collect_preview() is None
+    assert collector.diagnostics["NO_MATCHING_RULE"] == 1
+    client.official_search.assert_not_called()
+
+
+@pytest.mark.parametrize("query,hint,reason", [
+    ("사생활 논란", "ENTERTAINMENT", "TOPIC_ELIGIBILITY_UNCONFIRMED"),
+    ("신제품 러닝화", "ENTERTAINMENT", "CATEGORY_CONFLICT"),
+    ("신작 웹툰", "GAME", "OUT_OF_SCOPE"),
+])
+def test_policy_rejection_is_not_evidence_pending(query, hint, reason):
+    decision = classify(TrendingLead(query, NOW, "", frozenset({hint})), {})
+    assert decision.method == "REJECTED"
+    assert decision.reason_code == reason
+    assert not decision.needs_evidence
+    assert not decision.eligible
 
 
 def test_filter_before_limit_and_rotate():
