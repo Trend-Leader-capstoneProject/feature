@@ -30,6 +30,7 @@ SEARCHAPI_SOURCE_ID = "searchapi-kr-reviewed-news"
 SEARCHAPI_SCOPE = "SEARCHAPI_REVIEWED_NEWS_V1"
 INTEREST_SOURCE_ID = "searchapi-kr-interest"
 INTEREST_SCOPE = "SEARCHAPI_KR_INTEREST_V1"
+INTEREST_HYBRID_SCOPE = "SEARCHAPI_KR_INTEREST_HYBRID_V1"
 INTEREST_RELATED_SCOPE = "SEARCHAPI_KR_INTEREST_RELATED_V1"
 GODOT_IMAGE_SCOPE = "GODOT_FACTS_LINK_ICON_V1"
 GODOT_ICON_URL = "https://godotengine.org/assets/press/icon_color.png"
@@ -109,11 +110,17 @@ class IgdbOperationalAdapter:
 
     scope = IGDB_SCOPE
 
-    def __init__(self, query=None, *, include_cover=False):
+    def __init__(self, query=None, *, diversity=False, include_cover=False):
         self._bridge = (
-            IgdbSnapshotBridge(query, include_cover=include_cover)
+            IgdbSnapshotBridge(query, diversity=diversity, include_cover=include_cover)
             if query is not None else None
         )
+        if self._bridge is not None:
+            self.scope = self._bridge.scope
+
+    @property
+    def diagnostics(self):
+        return self._ready().diagnostics
 
     def _ready(self) -> IgdbSnapshotBridge:
         if self._bridge is None:

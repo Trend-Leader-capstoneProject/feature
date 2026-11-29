@@ -13,6 +13,8 @@ import pytest
 from app.trend_collection.freshness_policy import validate_snapshot_freshness
 from app.trend_collection.igdb_adapter import (
     COVER_PREFIX,
+    DIVERSITY_IMAGE_SCOPE,
+    DIVERSITY_SCOPE,
     GAME_IMAGE_FIELDS,
     IGDB_ID,
     IMAGE_SCOPE,
@@ -134,8 +136,12 @@ def test_igdb_requires_profile_source_scope():
     now = datetime(2026, 11, 21, tzinfo=timezone.utc)
     accepted = supply.parse_profile(raw, now)
     assert accepted.source(SOURCE_ID).scope == SCOPE
-    image = {**raw, "sources": [{**raw["sources"][0], "scope": IMAGE_SCOPE}]}
-    assert supply.parse_profile(image, now).source(SOURCE_ID).scope == IMAGE_SCOPE
+    diverse = {**raw, "sources": [{**raw["sources"][0], "scope": DIVERSITY_SCOPE}]}
+    approved = supply.parse_profile(diverse, now)
+    assert approved.source(SOURCE_ID).scope == DIVERSITY_SCOPE
+    for scope in (IMAGE_SCOPE, DIVERSITY_IMAGE_SCOPE):
+        image = {**raw, "sources": [{**raw["sources"][0], "scope": scope}]}
+        assert supply.parse_profile(image, now).source(SOURCE_ID).scope == scope
     wrong = {**raw, "sources": [{**raw["sources"][0], "scope": "OTHER"}]}
     with pytest.raises(SupplyBlocked, match="SOURCE_SCOPE_NOT_APPROVED"):
         supply.parse_profile(wrong, now)
@@ -250,6 +256,35 @@ def test_igdb_without_eligible_games_skips_before_writer(monkeypatch):
     assert calls == ["popularity_types", "popularity_primitives"]
 
 
+def test_diversity_scope_multiplatform_snapshot_and_freshness(monkeypatch):
+    query, calls = _fixture_query()
+
+    def multi_query(endpoint, body):
+        rows = query(endpoint, body)
+        if endpoint == "games":
+            rows[0]["platforms"].append({"id": 167, "name": "PlayStation 5"})
+        return rows
+
+    monkeypatch.setattr(supply, "_igdb_query", lambda role: multi_query)
+    source = supply.ApprovedSource(SOURCE_ID, DIVERSITY_SCOPE, "fixture-evidence")
+    collector = supply._operational_adapter(source, "collect")
+    preview = collector.collect_preview()
+    writer = supply._operational_adapter(source, "write")
+    now = datetime.now(timezone.utc)
+    snapshot = writer.verify(preview, now)
+    assert snapshot.child_name == "기타"
+    assert snapshot.candidate_identity == "igdb-game:1"
+    profile = Mock()
+    profile.source.return_value = source
+    supply.validate_snapshot_freshness(profile, snapshot, now)
+    profile.source.return_value = supply.ApprovedSource(
+        SOURCE_ID, SCOPE, "fixture-evidence",
+    )
+    with pytest.raises(SupplyBlocked, match="SOURCE_SNAPSHOT_MISMATCH"):
+        supply.validate_snapshot_freshness(profile, snapshot, now)
+    assert len(calls) == 6
+
+
 @pytest.mark.parametrize(("scope", "cover", "expected"), [
     (SCOPE, {"image_id": "cofixture"}, None),
     (IMAGE_SCOPE, {"image_id": "cofixture"}, COVER_PREFIX + "cofixture.jpg"),
@@ -328,3 +363,48 @@ def test_image_scope_does_not_trust_collector_thumbnail(monkeypatch):
     with pytest.raises(IgdbBlocked, match="PREVIEW_MISMATCH"):
         supply.run_writer(profile, envelope)
     writer.assert_not_called()
+
+@pytest.mark.parametrize("cover", [{"image_id": "cofixture"}, None])
+def test_combined_scope_preserves_diversity_and_optional_cover(monkeypatch, cover):
+    query, calls = _fixture_query()
+    game_queries = []
+
+    def credential_query(role, *, include_cover=False):
+        assert include_cover is (role == "write")
+
+        def transport(endpoint, body):
+            rows = query(endpoint, body)
+            if endpoint == "games":
+                game_queries.append(body)
+                rows[0]["platforms"].append({"id": 167, "name": "PlayStation 5"})
+                rows[0]["cover"] = cover
+            return rows
+
+        return transport
+
+    monkeypatch.setattr(supply, "_igdb_query", credential_query)
+    source = supply.ApprovedSource(SOURCE_ID, DIVERSITY_IMAGE_SCOPE, "fixture-rights")
+    envelope = supply.collect_envelope(source)
+    assert envelope.pop("diagnostics")["ROOT_OTHER"] == 1
+    assert envelope["preview"]["scope"] == DIVERSITY_SCOPE
+    assert envelope["preview"]["thumbnail_url"] is None
+    profile = Mock()
+    profile.source.return_value = source
+    profile.target = "local:fixture"
+    writer = Mock(return_value="COMMITTED")
+    monkeypatch.setattr(supply, "_write", writer)
+    monkeypatch.setattr(supply, "OperationalJournal", Mock())
+    assert supply.run_writer(profile, envelope)["status"] == "COMMITTED"
+    snapshot = writer.call_args.args[1]
+    assert snapshot.child_name == "기타"
+    assert snapshot.thumbnail_url == (COVER_PREFIX + "cofixture.jpg" if cover else None)
+    assert len(calls) == 6
+    assert "cover.image_id" not in game_queries[0]
+    assert "cover.image_id" in game_queries[1]
+    now = datetime.now(timezone.utc)
+    validate_snapshot_freshness(profile, snapshot, now)
+    profile.source.return_value = supply.ApprovedSource(
+        SOURCE_ID, IMAGE_SCOPE, "fixture-rights",
+    )
+    with pytest.raises(SupplyBlocked, match="SOURCE_SNAPSHOT_MISMATCH"):
+        validate_snapshot_freshness(profile, snapshot, now)

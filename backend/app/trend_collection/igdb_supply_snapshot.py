@@ -5,6 +5,7 @@ from hashlib import sha256
 
 from app.trend_collection.igdb_adapter import (
     COVER_URL,
+    DIVERSITY_SCOPE,
     SCOPE,
     SOURCE_ID,
     VISITS_ID,
@@ -23,7 +24,7 @@ UNBOUND = "UNBOUND_OPERATIONAL"
 
 
 def project_verified_popularity(
-    verified: dict, *, include_cover=False,
+    verified: dict, *, diversity=False, include_cover=False,
 ) -> PopularitySnapshot:
     """Call only on IgdbReviewAdapter.verify_review's rebuilt output.
 
@@ -31,7 +32,8 @@ def project_verified_popularity(
     """
     if type(verified) is not dict or verified.get("source_id") != SOURCE_ID:
         raise IgdbBlocked("INVALID_VERIFIED_PREVIEW")
-    if (verified.get("scope") != SCOPE
+    scope = DIVERSITY_SCOPE if diversity else SCOPE
+    if (verified.get("scope") != scope
             or verified.get("publication_status") != "NOT_FOR_PUBLICATION"
             or verified.get("publish_authorization") != "NONE"):
         raise IgdbBlocked("INVALID_VERIFIED_PREVIEW")
@@ -55,7 +57,7 @@ def project_verified_popularity(
         target=UNBOUND,
         candidate_identity=identity,
         evidence_ref=_digest({
-            "scope": SCOPE,
+            "scope": scope,
             "candidate_identity": identity,
             "evidence_digest": verified["evidence_digest"],
             "calculated_at": verified["calculated_at"],
@@ -83,9 +85,15 @@ class IgdbSnapshotBridge:
 
     scope = SCOPE
 
-    def __init__(self, query: Query, *, include_cover=False):
-        self._review = IgdbReviewAdapter(query)
+    def __init__(self, query: Query, *, diversity=False, include_cover=False):
         self._include_cover = include_cover is True
+        self._review = IgdbReviewAdapter(query, diversity=diversity)
+        self._diversity = diversity
+        self.scope = self._review.scope
+
+    @property
+    def diagnostics(self):
+        return self._review.diagnostics
 
     def collect_preview(self, *, after_game_id=None):
         return self._review.collect_review(
@@ -96,4 +104,6 @@ class IgdbSnapshotBridge:
         verified = self._review.verify_review(
             preview, now, include_cover=self._include_cover,
         )
-        return project_verified_popularity(verified, include_cover=self._include_cover)
+        return project_verified_popularity(
+            verified, diversity=self._diversity, include_cover=self._include_cover,
+        )

@@ -7,6 +7,8 @@ from hashlib import sha256
 from app.trend_collection.godot_release_collector import REPO
 from app.trend_collection.igdb_adapter import (
     COVER_URL,
+    DIVERSITY_IMAGE_SCOPE as IGDB_DIVERSITY_IMAGE_SCOPE,
+    DIVERSITY_SCOPE as IGDB_DIVERSITY_SCOPE,
     IMAGE_SCOPE as IGDB_IMAGE_SCOPE,
     SCOPE as IGDB_SCOPE,
     SOURCE_ID as IGDB_SOURCE_ID,
@@ -38,6 +40,7 @@ from app.trend_collection.searchapi_supply_snapshot import (
 from app.trend_collection.supply_adapter import (
     GODOT_ICON_URL,
     GODOT_IMAGE_SCOPE,
+    INTEREST_HYBRID_SCOPE,
     INTEREST_RELATED_SCOPE,
     INTEREST_SCOPE,
     INTEREST_SOURCE_ID,
@@ -73,6 +76,11 @@ def validate_snapshot_freshness(profile, snapshot, now: datetime) -> None:
         window = RELEASE_WINDOW
     elif type(snapshot) is PopularitySnapshot:
         source_id, scope = IGDB_SOURCE_ID, IGDB_SCOPE
+        children = {"PC 게임", "모바일 게임", "콘솔 게임"}
+        approved_scope = profile.source(source_id).scope
+        if approved_scope in {IGDB_DIVERSITY_SCOPE, IGDB_DIVERSITY_IMAGE_SCOPE}:
+            scope = approved_scope
+            children.add("기타")
         identity = snapshot.candidate_identity
         if (
             not isinstance(identity, str)
@@ -81,7 +89,7 @@ def validate_snapshot_freshness(profile, snapshot, now: datetime) -> None:
             or snapshot.metric_id != VISITS_ID
             or type(snapshot.rank) is not int or not 1 <= snapshot.rank <= 20
             or snapshot.parent_code != "GAME"
-            or snapshot.child_name not in {"PC 게임", "모바일 게임", "콘솔 게임"}
+            or snapshot.child_name not in children
             or not isinstance(snapshot.source_url, str)
             or SOURCE_URL.fullmatch(snapshot.source_url) is None
         ):
@@ -118,6 +126,8 @@ def validate_snapshot_freshness(profile, snapshot, now: datetime) -> None:
                 raise SupplyBlocked("ARTICLE_SNAPSHOT_INVALID") from None
         elif snapshot.related_articles:
             raise SupplyBlocked("ARTICLE_SCOPE_NOT_APPROVED")
+        elif approved.scope == INTEREST_HYBRID_SCOPE:
+            scope = INTEREST_HYBRID_SCOPE
         reference_time = snapshot.started_at_utc
         window = INTEREST_WINDOW
     elif type(snapshot) is NewsSnapshot:
@@ -149,8 +159,10 @@ def validate_snapshot_freshness(profile, snapshot, now: datetime) -> None:
         scope = GODOT_IMAGE_SCOPE
         if thumbnail != GODOT_ICON_URL and thumbnail is not None:
             raise SupplyBlocked("THUMBNAIL_SNAPSHOT_INVALID")
-    elif type(snapshot) is PopularitySnapshot and approved_scope == IGDB_IMAGE_SCOPE:
-        scope = IGDB_IMAGE_SCOPE
+    elif type(snapshot) is PopularitySnapshot and approved_scope in {
+        IGDB_IMAGE_SCOPE, IGDB_DIVERSITY_IMAGE_SCOPE,
+    }:
+        scope = approved_scope
         if thumbnail is not None and (
             not isinstance(thumbnail, str) or COVER_URL.fullmatch(thumbnail) is None
         ):
