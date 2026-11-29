@@ -25,9 +25,15 @@ from app.trend_collection.searchapi_discovery import (
 )
 from app.trend_collection.searchapi_interest_classifier import (
     BLOCKED,
+    CONTEXTUAL_ANCHORS,
+    CONTEXTUAL_BLOCKED,
+    CONTEXTUAL_MARKER,
+    CONTEXTUAL_SUBJECT_LENGTH,
+    CONTEXTUAL_VERSION,
     MODIFIERS,
     RULES,
     VERSION as CLASSIFIER_VERSION,
+    ClassificationDecision,
     classify,
 )
 from app.trend_collection.searchapi_official_content import (
@@ -55,6 +61,7 @@ SOURCE_ID = INTEREST_SOURCE_ID
 SCOPE = INTEREST_SCOPE
 # Not registered or accepted by the production role/profile boundary.
 OFFICIAL_SCOPE = "SEARCHAPI_KR_INTEREST_OFFICIAL_V1"
+CONTEXTUAL_SCOPE = "SEARCHAPI_KR_INTEREST_CONTEXTUAL_V1"
 SOURCE_URL = "https://trends.google.com/trending?geo=KR&hl=ko&hours=24"
 WINDOW = timedelta(hours=24)
 PREVIEW_WINDOW = timedelta(minutes=10)
@@ -95,6 +102,11 @@ class InterestSnapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class ContextualInterestSnapshot(InterestSnapshot):
+    """Staging-only type; existing freshness/Writer rejects it."""
+
+
+@dataclass(frozen=True, slots=True)
 class OfficialInterestSnapshot(InterestSnapshot):
     """Staging-only type; existing freshness/Writer rejects it."""
 
@@ -124,6 +136,7 @@ class SearchInterestAdapter:
         self, client, *, topics: Mapping[str, tuple[str, str]], clock=None,
         allow_missing_news_token: bool = False, hybrid: bool = False,
         official_reader: OfficialContentReader | None = None,
+        contextual: bool = False,
     ):
         if not callable(getattr(client, "trending_now", None)):
             raise SupplyBlocked("INTEREST_CLIENT_REQUIRED")
@@ -135,6 +148,13 @@ class SearchInterestAdapter:
             if not hybrid or type(official_reader) is not OfficialContentReader:
                 raise SupplyBlocked("OFFICIAL_READER_SCOPE_INVALID")
             self.scope = OFFICIAL_SCOPE
+        if type(contextual) is not bool or (
+            contextual and (not hybrid or official_reader is not None)
+        ):
+            raise SupplyBlocked("CONTEXTUAL_SCOPE_INVALID")
+        self._contextual = contextual
+        if contextual:
+            self.scope = CONTEXTUAL_SCOPE
         self._official_reader = official_reader
         self._allow_missing_news_token = allow_missing_news_token or hybrid
         self.diagnostics: dict[str, int] = {}
@@ -150,22 +170,31 @@ class SearchInterestAdapter:
             ):
                 raise SupplyBlocked("INTEREST_CATALOG_INVALID")
         self._policy_ref = _digest({
-            "version": CLASSIFIER_VERSION,
+            "version": CONTEXTUAL_VERSION if contextual else CLASSIFIER_VERSION,
             "catalog": self._topics,
             "rules": sorted((list(pair), terms) for pair, terms in RULES.items()),
             "modifiers": sorted(MODIFIERS),
             "blocked": sorted(BLOCKED),
+            **({
+                "contextual_anchors": CONTEXTUAL_ANCHORS,
+                "contextual_blocked": sorted(CONTEXTUAL_BLOCKED),
+                "contextual_marker": CONTEXTUAL_MARKER,
+                "contextual_subject_length": CONTEXTUAL_SUBJECT_LENGTH,
+            } if contextual else {}),
             **(
                 {"official_evidence_version": EVIDENCE_VERSION}
                 if official_reader is not None else {}
             ),
         }) if hybrid else None
 
+    def _classify(self, lead: TrendingLead) -> ClassificationDecision:
+        return classify(lead, self._topics, contextual=self._contextual)
+
     def _eligible(self, lead: TrendingLead, now: datetime) -> bool:
         if self._hybrid:
             return (
                 lead.is_active and timedelta(0) <= now - lead.started_at_utc <= WINDOW
-                and classify(lead, self._topics).eligible
+                and self._classify(lead).eligible
             )
         category = self._topics.get(lead.query)
         return (
@@ -188,7 +217,7 @@ class SearchInterestAdapter:
             "observed_at_utc": observed.isoformat(),
         }
         if self._hybrid:
-            decision = classify(lead, self._topics)
+            decision = self._classify(lead)
             preview["classification"] = asdict(decision)
             preview["classification"]["rule_ids"] = list(decision.rule_ids)
             preview["classification_policy_ref"] = self._policy_ref
@@ -209,7 +238,7 @@ class SearchInterestAdapter:
     ) -> OfficialContentEvidence | None:
         if self._official_reader is None or not _detail_url(url):
             return None
-        if not classify(lead, self._topics).needs_evidence:
+        if not self._classify(lead).needs_evidence:
             return None
         if "ENTERTAINMENT" not in lead.possible_root_codes:
             return None
@@ -255,7 +284,7 @@ class SearchInterestAdapter:
         eligible = []
         pending = []
         for lead in leads:
-            decision = classify(lead, self._topics)
+            decision = self._classify(lead)
             counts[decision.method if decision.eligible else decision.reason_code] += 1
             if decision.eligible:
                 eligible.append(lead)
@@ -382,7 +411,7 @@ class SearchInterestAdapter:
                 raise SupplyBlocked("INTEREST_CLASSIFICATION_UNCONFIRMED")
             parent, child = evidence.parent_code, evidence.child_name
         elif self._hybrid:
-            decision = classify(lead, self._topics)
+            decision = self._classify(lead)
             if not decision.eligible:
                 raise SupplyBlocked("INTEREST_CLASSIFICATION_UNCONFIRMED")
             parent, child = decision.parent_code, decision.child_name
@@ -432,5 +461,12 @@ class SearchInterestAdapter:
                     for field in fields(snapshot)
                 },
                 official_evidence=evidence,
+            )
+        if self._contextual:
+            return ContextualInterestSnapshot(
+                **{
+                    field.name: getattr(snapshot, field.name)
+                    for field in fields(snapshot)
+                },
             )
         return snapshot
