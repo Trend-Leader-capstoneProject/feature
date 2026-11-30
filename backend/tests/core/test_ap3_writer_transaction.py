@@ -13,6 +13,7 @@ import pytest
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import URL
 
+from app.db.seeds.category_master import seed_category_master
 from app.trend_collection.publication_policy import synthetic_fixture_decision
 from app.trend_collection.searchapi_explore import Topic
 from app.trend_collection.searchapi_explore_adapter import (
@@ -31,7 +32,12 @@ from scripts.ap3_writer_transaction import (
     insert_trend_item,
     run_synthetic_batch,
 )
-from scripts.explore_writer_transaction import FieldCounts, run_synthetic_field
+from scripts.explore_writer_transaction import (
+    FieldCounts,
+    _process_item,
+    _stage_field,
+    run_synthetic_field,
+)
 from scripts.run_auto_supply import inspect_snapshot
 
 
@@ -442,3 +448,99 @@ def test_explore_operational_target_rejected_before_connection(journal):
     assert result.status == "BLOCKED_NON_SYNTHETIC_TARGET"
     engine.connect.assert_not_called()
     assert state(path) == []
+
+
+def test_explore_unknown_commit_blocks_other_slot(engine, journal, monkeypatch):
+    log, path = journal
+    commit = engine.dialect.do_commit
+
+    def lose_commit_response(connection):
+        commit(connection)
+        raise RuntimeError("fixture lost commit response")
+
+    monkeypatch.setattr(engine.dialect, "do_commit", lose_commit_response)
+    result = run_synthetic_field(
+        engine, log, explore_batch(), slot=1, now=EXPLORE_NOW,
+    )
+    assert result.status == "COMMIT_UNKNOWN"
+    assert result.counts is None
+    assert counts(engine) == (2, 2, 2)
+    assert state(path) == [("COMMIT_UNKNOWN",)]
+    with pytest.raises(JournalBlocked, match="JOURNAL_UNRESOLVED_ATTEMPT"):
+        run_synthetic_field(
+            engine, log, explore_batch(), slot=2, now=EXPLORE_NOW,
+        )
+
+
+@pytest.mark.integration
+def test_explore_mariadb_insert_refresh_and_conflict(db_session):
+    """Use the existing rollback-only test DB, not an operational profile."""
+    seed_category_master(db_session)
+    conn = db_session.connection()
+    batch = explore_batch(entries=((1, 1),))
+    field = project_field(batch, slot=1, now=EXPLORE_NOW)
+    assert _stage_field(conn, field, lock=True) == FieldCounts(inserted=1)
+    sql = text(
+        "SELECT t.trend_id, t.first_collected_at, t.last_collected_at, "
+        "s.source_id, s.collected_at, s.external_id, t.status "
+        "FROM trends t JOIN trend_sources s ON t.trend_id = s.trend_id "
+        "WHERE s.external_id = :ident"
+    )
+    params = {"ident": field.items[0].external_id}
+    before = conn.execute(sql, params).one()
+    later = EXPLORE_NOW + timedelta(days=1)
+    field2 = project_field(
+        explore_batch(later, entries=((1, 1),), group="top"), slot=2, now=later,
+    )
+    assert _stage_field(conn, field2, lock=True) == FieldCounts(refreshed=1)
+    after = conn.execute(sql, params).one()
+    assert after[0:2] == before[0:2]
+    assert after[3] == before[3]
+    assert after[2] == after[4] == later.replace(tzinfo=None)
+    assert after[5:] == before[5:]
+    alias = project_field(
+        explore_batch(later, entries=((3, 1),)), slot=3, now=later,
+    )
+    assert _stage_field(conn, alias, lock=True) == FieldCounts(skipped=1)
+    conn.execute(text("UPDATE trends SET status='HIDDEN' WHERE trend_id=:id"),
+                 {"id": after[0]})
+    next_at = later + timedelta(days=1)
+    hidden = project_field(
+        explore_batch(next_at, entries=((1, 1),)), slot=4, now=next_at,
+    )
+    assert _stage_field(conn, hidden, lock=True) == FieldCounts(skipped=1)
+    assert conn.execute(sql, params).one()[6] == "HIDDEN"
+
+
+@pytest.mark.integration
+def test_explore_mariadb_field_rollback(db_session, monkeypatch):
+    """A failed second item rolls back earlier refresh in a single field."""
+    seed_category_master(db_session)
+    conn = db_session.connection()
+    field = project_field(
+        explore_batch(entries=((1, 1),)), slot=1, now=EXPLORE_NOW,
+    )
+    assert _stage_field(conn, field, lock=True) == FieldCounts(inserted=1)
+    later = EXPLORE_NOW + timedelta(days=1)
+    refresh = project_field(explore_batch(later), slot=2, now=later)
+
+    def fail_second(connection, item, category_id, at, *, lock):
+        if item.external_id == refresh.items[1].external_id:
+            raise RuntimeError("fixture second item failed")
+        return _process_item(connection, item, category_id, at, lock=lock)
+
+    monkeypatch.setattr(
+        "scripts.explore_writer_transaction._process_item", fail_second,
+    )
+    with pytest.raises(RuntimeError, match="fixture second item failed"):
+        with conn.begin_nested():
+            _stage_field(conn, refresh, lock=True)
+    sql = text(
+        "SELECT collected_at FROM trend_sources WHERE external_id=:ident",
+    )
+    assert conn.execute(
+        sql, {"ident": field.items[0].external_id},
+    ).scalar_one() == EXPLORE_NOW.replace(tzinfo=None)
+    assert conn.execute(
+        sql, {"ident": refresh.items[1].external_id},
+    ).first() is None
