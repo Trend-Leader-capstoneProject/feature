@@ -159,7 +159,15 @@ def _valid_evidence_binding(binding: object) -> bool:
         and all(
             type(pair) is tuple and len(pair) == 2
             and all(type(value) is str for value in pair)
-            and pair in CATALOG_PAIRS and pair[1] != "기타"
+            and pair in CATALOG_PAIRS
+            and (
+                pair[1] != "기타"
+                or (
+                    pair == ("ENTERTAINMENT", "기타")
+                    and binding.source_id == "wikidata"
+                    and binding.policy_version == "wikidata-evidence-1"
+                )
+            )
             for pair in pairs
         )
         and tuple(sorted(set(pairs))) == pairs

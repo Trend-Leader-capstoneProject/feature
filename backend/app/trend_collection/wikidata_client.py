@@ -1,0 +1,133 @@
+"""One role-local Wikidata request; no publication authority."""
+
+import json
+import re
+from http.client import HTTPException
+from time import monotonic
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+from app.trend_collection.supply_adapter import SupplyBlocked
+
+ENDPOINT = "https://www.wikidata.org/w/api.php"
+TIMEOUT = 5
+MAX_BYTES = 2 * 1024 * 1024
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise SupplyBlocked("WIKIDATA_REDIRECT_BLOCKED")
+
+
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON field")
+        result[key] = value
+    return result
+
+
+def _reject_constant(_):
+    raise ValueError("non-finite JSON value")
+
+
+def valid_title(title):
+    # Pipe is the Action API multi-value separator; never send a batch.
+    return (
+        type(title) is str and 1 <= len(title) <= 255
+        and bool(title.strip()) and "|" not in title
+        and not any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in title)
+        and not any(0xD800 <= ord(char) <= 0xDFFF for char in title)
+    )
+
+
+class WikidataClient:
+    """Construct once per independent role attempt; no automatic retry."""
+
+    def __init__(self, contact: str, *, opener=None):
+        if (
+            type(contact) is not str
+            or re.fullmatch(r"[^\s@();]+@[^\s@();]+\.[^\s@();]+", contact) is None
+            or not contact.isascii() or not contact.isprintable()
+            or len(contact) > 254
+        ):
+            raise SupplyBlocked("WIKIDATA_CONTACT_INVALID")
+        self._user_agent = f"TrendLeader-Evidence/1.0 ({contact})"
+        self._opener = opener if opener is not None else build_opener(
+            ProxyHandler({}), _NoRedirect(),
+        )
+        self._used = False
+
+    def get_entity(self, title: str) -> dict:
+        if not valid_title(title):
+            raise SupplyBlocked("WIKIDATA_TITLE_INVALID")
+        if self._used:
+            raise SupplyBlocked("WIKIDATA_REQUEST_BUDGET")
+        # Consume before I/O, including failures.
+        self._used = True
+        query = urlencode({
+            "action": "wbgetentities", "sites": "kowiki", "titles": title,
+            "props": "labels|aliases|claims|sitelinks", "languages": "ko|en",
+            "sitefilter": "kowiki", "format": "json", "maxlag": 5,
+        })
+        request = Request(
+            f"{ENDPOINT}?{query}",
+            headers={
+                "User-Agent": self._user_agent, "Accept": "application/json",
+                "Accept-Encoding": "identity",
+            },
+            method="GET",
+        )
+        deadline = monotonic() + TIMEOUT
+        try:
+            with self._opener.open(request, timeout=TIMEOUT) as response:
+                if response.status != 200:
+                    raise SupplyBlocked("WIKIDATA_UNEXPECTED_STATUS")
+                if (
+                    response.headers.get("Content-Encoding", "identity")
+                    != "identity"
+                    or response.headers.get_content_type() != "application/json"
+                ):
+                    raise SupplyBlocked("WIKIDATA_RESPONSE_MEDIA_INVALID")
+                data = bytearray()
+                while True:
+                    if monotonic() >= deadline:
+                        raise SupplyBlocked("WIKIDATA_TIMEOUT")
+                    chunk = response.read1(min(65536, MAX_BYTES + 1 - len(data)))
+                    if monotonic() >= deadline:
+                        raise SupplyBlocked("WIKIDATA_TIMEOUT")
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+                    if len(data) > MAX_BYTES:
+                        raise SupplyBlocked("WIKIDATA_RESPONSE_TOO_LARGE")
+        except HTTPError as exc:
+            try:
+                raise SupplyBlocked(f"WIKIDATA_HTTP_{exc.code}") from None
+            finally:
+                exc.close()
+        except (TimeoutError,):
+            raise SupplyBlocked("WIKIDATA_TIMEOUT") from None
+        except (URLError, OSError, HTTPException):
+            raise SupplyBlocked("WIKIDATA_NETWORK_ERROR") from None
+        try:
+            payload = json.loads(
+                data, object_pairs_hook=_unique_object,
+                parse_constant=_reject_constant,
+            )
+        except (ValueError, UnicodeError, RecursionError):
+            raise SupplyBlocked("WIKIDATA_INVALID_JSON") from None
+        if type(payload) is not dict:
+            raise SupplyBlocked("WIKIDATA_RESPONSE_INVALID")
+        if "error" in payload:
+            error = payload["error"]
+            if type(error) is dict and error.get("code") == "maxlag":
+                raise SupplyBlocked("WIKIDATA_MAXLAG")
+            raise SupplyBlocked("WIKIDATA_API_ERROR")
+        if "warnings" in payload or type(payload.get("success")) is not int or (
+            payload["success"] != 1
+        ):
+            raise SupplyBlocked("WIKIDATA_RESPONSE_INVALID")
+        return payload

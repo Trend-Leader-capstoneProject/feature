@@ -224,3 +224,48 @@ def test_unambiguous_perfume_type_is_contextual_but_homonym_is_not():
     for query in ("샤넬 향수", "고향에 대한 향수"):
         lead = TrendingLead(query, NOW, "", hints)
         assert classify(lead, {}, contextual=True).needs_evidence
+
+
+def test_wikidata_real_resolver_staging_round_trip():
+    from app.trend_collection.wikidata_resolver import WikidataResolver
+
+    query = "욕망의 덫"
+    payload = {"entities": {"Q140423087": {
+        "id": "Q140423087", "type": "item",
+        "sitelinks": {"kowiki": {"site": "kowiki", "title": query}},
+        "claims": {"P31": [{
+            "rank": "normal", "mainsnak": {
+                "property": "P31", "datatype": "wikibase-item", "snaktype": "value",
+                "datavalue": {"type": "wikibase-entityid", "value": {
+                    "entity-type": "item", "id": "Q5398426",
+                }},
+            },
+        }]},
+    }}}
+    collector, cc, _ = adapter([item(query)])
+    writer, wc, _ = adapter([item(query)])
+    clients = [Mock(), Mock()]
+    for client in clients:
+        client.get_entity.return_value = payload
+    collector = SearchInterestAdapter(
+        cc, topics={}, hybrid=True, contextual=True,
+        evidence_resolver=WikidataResolver(clients[0]), clock=lambda: NOW,
+    )
+    writer = SearchInterestAdapter(
+        wc, topics={}, hybrid=True, contextual=True,
+        evidence_resolver=WikidataResolver(clients[1]), clock=lambda: NOW,
+    )
+    preview = json.loads(json.dumps(collector.collect_preview(opportunity=1)))
+    snapshot = writer.verify(preview, NOW)
+    assert type(snapshot) is EvidenceInterestSnapshot
+    assert (snapshot.parent_code, snapshot.child_name) == ("ENTERTAINMENT", "기타")
+    for client in clients:
+        client.get_entity.assert_called_once_with(query)
+    with pytest.raises(SupplyBlocked, match="SNAPSHOT_TYPE_NOT_SUPPORTED"):
+        validate_snapshot_freshness(None, snapshot, NOW)
+
+
+def test_other_provider_cannot_bind_other_category():
+    binding = replace(BINDING, category_pairs=(("ENTERTAINMENT", "기타"),))
+    with pytest.raises(SupplyBlocked, match="EVIDENCE_BINDING_INVALID"):
+        adapter([item(QUERY)], binding=binding)
