@@ -190,3 +190,13 @@ def test_explore_visibility_48h_boundary_and_refresh(db_session: Session):
     old.status = TrendStatus.HIDDEN
     db_session.flush()
     assert old.trend_id not in _page(repository)
+
+
+def test_explore_expiry_preserves_nullable_legacy_source(db_session: Session):
+    at = NOW.replace(tzinfo=None) - timedelta(days=180)
+    trend = _trend(db_session, "expiry-explore-null-legacy", at)
+    source = _source(db_session, trend, None, at, url="https://example.org/legacy")
+    repo = _repository(db_session)
+    assert trend.trend_id in _page(repo)
+    latest = repo.find_latest_sources_by_trend_ids([trend.trend_id])
+    assert latest[trend.trend_id].source_id == source.source_id

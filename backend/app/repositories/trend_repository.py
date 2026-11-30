@@ -76,6 +76,7 @@ class TrendRepository:
             ),
             and_(
                 TrendSource.platform == TrendSourcePlatform.ETC,
+                TrendSource.external_id.is_not(None),
                 TrendSource.external_id.startswith(EXPLORE_PREFIX),
                 or_(
                     TrendSource.collected_at <= now - EXPLORE_WINDOW,
