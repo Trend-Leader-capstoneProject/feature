@@ -1,7 +1,6 @@
 """Root-only Explore scheduler; no automatic activation or state replacement."""
 
 import argparse
-import fcntl
 import json
 import os
 import subprocess
@@ -166,7 +165,7 @@ def cycle(profile, path, state, *, invoke, clock=time.time,
             break
     now = _stamp(clock, work["last_clock"])
     failures = min(3, state["rate_failures"] + 1) if rate else 0
-    valid_deadline = type(deadline) is int and deadline >= now if rate else True
+    valid_deadline = type(deadline) is int and deadline >= 0 if rate else True
     hold = rate and (not valid_deadline or failures >= 3)
     not_before = now + INTERVAL
     if rate:
@@ -190,6 +189,8 @@ def cycle(profile, path, state, *, invoke, clock=time.time,
 
 @contextmanager
 def _control_lock():
+    import fcntl
+
     with base._root_file(base.CONTROL / "control.lock") as stream:
         fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield
@@ -255,6 +256,8 @@ def main():
     try:
         if sys.platform != "linux" or os.geteuid() != 0:
             raise RuntimeError("ADMIN_LINUX_ROOT_REQUIRED")
+        import fcntl
+
         base._root_directory(base.CONTROL)
         base._root_directory(legacy.RUNTIME / "backend")
         path = base.CONTROL / STATE_NAME

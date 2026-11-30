@@ -160,3 +160,32 @@ def test_legacy_pending_and_clock_rollback_block():
 def test_state_schema_rejects_invalid(change):
     with pytest.raises(RuntimeError, match="EXPLORE_STATE_INVALID"):
         control.validate_state({**state(), **change}, Profile())
+
+
+@pytest.mark.parametrize("deadline,prior", [(None, 0), (NOW + 60, 2)])
+def test_untrusted_rate_deadline_or_third_failure_holds(deadline, prior):
+    writes, persist = recorder()
+    invoke = Mock(return_value=(2, {
+        "status": "HOLD", "reason": "RATE_LIMITED",
+        "retry_not_before": deadline,
+    }))
+    result = control.cycle(
+        Profile(), PATH, {**state(), "rate_failures": prior}, invoke=invoke,
+        clock=lambda: NOW, persist=persist,
+    )
+    assert result["reason"] == "RATE_LIMITED"
+    assert writes[-1]["pending"]
+    assert writes[-1]["next_group"] == 0
+    invoke.assert_called_once()
+
+
+def test_elapsed_valid_rate_deadline_respects_normal_cooldown():
+    writes, persist = recorder()
+    invoke = Mock(return_value=(2, {
+        "status": "HOLD", "reason": "RATE_LIMITED", "retry_not_before": NOW - 1,
+    }))
+    control.cycle(
+        Profile(), PATH, state(), invoke=invoke, clock=lambda: NOW, persist=persist,
+    )
+    assert not writes[-1]["pending"]
+    assert writes[-1]["not_before"] == NOW + 12 * 3600
