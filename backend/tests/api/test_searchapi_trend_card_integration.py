@@ -36,6 +36,8 @@ from app.trend_collection.searchapi_interest import (
     SOURCE_ID as INTEREST_SOURCE_ID,
     SOURCE_URL as INTEREST_URL,
     SearchInterestAdapter,
+    WikidataInterestAdapter,
+    WikidataInterestSnapshot,
 )
 from app.trend_collection.searchapi_review_pipeline import SearchApiReviewCandidate
 from app.trend_collection.searchapi_supply_snapshot import (
@@ -45,7 +47,12 @@ from app.trend_collection.searchapi_supply_snapshot import (
     ReviewedNewsCase,
     SearchApiSnapshotBridge,
 )
-from app.trend_collection.supply_adapter import ADAPTERS, SupplyBlocked, bind_snapshot
+from app.trend_collection.supply_adapter import (
+    ADAPTERS,
+    INTEREST_WIKIDATA_SCOPE,
+    SupplyBlocked,
+    bind_snapshot,
+)
 from scripts.ap3_writer_transaction import _category_id, insert_trend_item
 from scripts.run_auto_supply import inspect_snapshot
 
@@ -375,12 +382,13 @@ def test_reviewed_news_rejects_tampered_preview_and_missing_scope():
         )
 
 
+@pytest.mark.parametrize("wikidata", [False, True])
 def test_interest_card_and_expiry_use_existing_api_and_writer(
-    client: TestClient, db_session: Session,
+    client: TestClient, db_session: Session, wikidata: bool,
 ):
     now = datetime.now(timezone.utc).replace(microsecond=0)
-    topic = "관심도 검증용 작품"
-    topics = {topic: ("ENTERTAINMENT", "드라마")}
+    topic = "욕망의 덫" if wikidata else "관심도 검증용 작품"
+    topics = {} if wikidata else {topic: ("ENTERTAINMENT", "드라마")}
     collector, writer = Mock(), Mock()
     for upstream in (collector, writer):
         upstream.trending_now.return_value = {
@@ -394,15 +402,48 @@ def test_interest_card_and_expiry_use_existing_api_and_writer(
                 "news_token": "fixture-token", "categories": ["entertainment"],
             }],
         }
-    preview = SearchInterestAdapter(
-        collector, topics=topics, clock=lambda: now,
-    ).collect_preview()
-    assert preview is not None
-    row = SearchInterestAdapter(writer, topics=topics).verify(preview, now)
+    if wikidata:
+        # Reconstructed preflight facts, not a live provider response.
+        wiki_clients = [Mock(), Mock()]
+        for upstream in wiki_clients:
+            upstream.get_entity.return_value = {"entities": {"Q140423087": {
+                "id": "Q140423087", "type": "item",
+                "sitelinks": {"kowiki": {"site": "kowiki", "title": topic}},
+                "claims": {"P31": [{
+                    "rank": "normal", "mainsnak": {
+                        "property": "P31", "datatype": "wikibase-item",
+                        "snaktype": "value", "datavalue": {
+                            "type": "wikibase-entityid", "value": {
+                                "entity-type": "item", "id": "Q5398426",
+                            },
+                        },
+                    },
+                }]},
+            }}}
+        preview = WikidataInterestAdapter(
+            collector, topics=topics, clock=lambda: now,
+            wikidata_client=wiki_clients[0],
+        ).collect_preview(opportunity=1)
+        assert preview is not None
+        row = WikidataInterestAdapter(
+            writer, topics=topics, wikidata_client=wiki_clients[1],
+        ).verify(preview, now)
+        assert type(row) is WikidataInterestSnapshot
+        assert row.classification_evidence is not None
+        for upstream in wiki_clients:
+            upstream.get_entity.assert_called_once_with(topic)
+    else:
+        preview = SearchInterestAdapter(
+            collector, topics=topics, clock=lambda: now,
+        ).collect_preview()
+        assert preview is not None
+        row = SearchInterestAdapter(writer, topics=topics).verify(preview, now)
     row = bind_snapshot(row, policy="AUTO_V1", target="isolated-test")
     profile = SimpleNamespace(
         source=lambda source_id: SimpleNamespace(
-            scope=INTEREST_SCOPE if source_id == INTEREST_SOURCE_ID else "WRONG",
+            scope=(INTEREST_WIKIDATA_SCOPE if wikidata else INTEREST_SCOPE)
+            if source_id == INTEREST_SOURCE_ID else "WRONG",
+            evidence_rights_ref="fixture-only-cc0" if wikidata else None,
         ),
     )
     validate_snapshot_freshness(profile, row, now)
@@ -413,8 +454,8 @@ def test_interest_card_and_expiry_use_existing_api_and_writer(
     db_session.add(parent)
     db_session.flush()
     child = Category(
-        category_code=None, category_name="드라마", sort_order=1,
-        is_active=True, parent_id=parent.category_id,
+        category_code=None, category_name="기타" if wikidata else "드라마",
+        sort_order=1, is_active=True, parent_id=parent.category_id,
     )
     db_session.add(child)
     db_session.flush()

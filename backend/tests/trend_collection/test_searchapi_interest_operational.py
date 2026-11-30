@@ -70,3 +70,44 @@ def test_no_candidate_uses_existing_controller_contract(monkeypatch):
     assert supply.collect_envelope(_source()) == {
         "source_id": SOURCE_ID, "status": "NO_ELIGIBLE_CANDIDATE",
     }
+
+
+@pytest.mark.parametrize("role", ["collect", "write"])
+def test_wikidata_contact_reads_only_its_protected_role_file(monkeypatch, role):
+    reader = Mock(return_value=CredentialStream(
+        b'{"contact":"test@example.org"}',
+    ))
+    monkeypatch.setattr(supply, "_root_file", reader)
+    monkeypatch.setattr(supply, "os", SimpleNamespace(
+        fstat=lambda _: SimpleNamespace(st_gid=1000, st_mode=stat.S_IFREG | 0o640),
+        getegid=lambda: 1000,
+    ))
+    factory = Mock()
+    monkeypatch.setattr(supply, "WikidataClient", factory)
+    assert supply._wikidata_client(role) is factory.return_value
+    reader.assert_called_once_with(
+        supply.CONTROL / f"wikidata-{role}-contact.json", secret=True,
+    )
+    factory.assert_called_once_with("test@example.org")
+
+
+@pytest.mark.parametrize("gid,mode", [(1001, 0o640), (1000, 0o644), (1000, 0o660)])
+def test_wikidata_contact_rejects_wrong_group_or_mode(monkeypatch, gid, mode):
+    monkeypatch.setattr(supply, "_root_file", Mock(return_value=CredentialStream(
+        b'{"contact":"test@example.org"}',
+    )))
+    monkeypatch.setattr(supply, "os", SimpleNamespace(
+        fstat=lambda _: SimpleNamespace(st_gid=gid, st_mode=stat.S_IFREG | mode),
+        getegid=lambda: 1000,
+    ))
+    factory = Mock()
+    monkeypatch.setattr(supply, "WikidataClient", factory)
+    with pytest.raises(SupplyBlocked, match="WIKIDATA_CONTACT_SCOPE_INVALID"):
+        supply._wikidata_client("collect")
+    factory.assert_not_called()
+
+
+def test_wikidata_contact_missing_is_not_a_clean_miss(monkeypatch):
+    monkeypatch.setattr(supply, "_root_file", Mock(side_effect=FileNotFoundError))
+    with pytest.raises(SupplyBlocked, match="WIKIDATA_CONTACT_UNAVAILABLE"):
+        supply._wikidata_client("write")
