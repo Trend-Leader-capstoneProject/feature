@@ -1,0 +1,219 @@
+"""Protected Explore role entry point; requires external scheduler provisioning.
+
+Legacy approval, control lock, journal inode and role-scoped credentials are
+reused. This module never provisions a slot, grant, profile or scheduler state.
+"""
+
+import argparse
+import json
+import re
+import sys
+from dataclasses import asdict, dataclass
+from datetime import timedelta
+from uuid import uuid4
+
+from app.trend_collection.godot_release_collector import RateLimited
+from app.trend_collection.publication_policy import _digest
+from app.trend_collection.searchapi_explore import CATEGORIES, Topic
+from app.trend_collection.searchapi_explore_adapter import (
+    ExploreReviewAdapter,
+    ReviewBatch,
+    ReviewedTopic,
+    SubjectEvidence,
+)
+from app.trend_collection.searchapi_explore_evidence import ExploreEvidenceResolver
+from app.trend_collection.searchapi_explore_snapshot import project_field
+from app.trend_collection.supply_adapter import SupplyBlocked, utc
+from app.trend_collection.wikidata_client import WikidataRateLimited
+from scripts import run_auto_supply as base
+from scripts.explore_writer_transaction import _stage_field
+
+SLOT_WINDOW = timedelta(minutes=15)
+
+
+@dataclass(frozen=True, slots=True)
+class Slot:
+    ordinal: int
+    root: str
+    role: str
+    issued_at: str
+    expires_at: str
+    approval_digest: str
+
+
+def parse_slot(raw, profile, role, now):
+    if (type(raw) is not dict or set(raw) != set(Slot.__dataclass_fields__)
+            or type(raw["ordinal"]) is not int
+            or not 1 <= raw["ordinal"] < 10**18
+            or type(raw["root"]) is not str or raw["root"] not in CATEGORIES
+            or role not in {"collect", "write"} or raw["role"] != role
+            or raw["approval_digest"] != _digest(asdict(profile))):
+        raise SupplyBlocked("EXPLORE_SLOT_INVALID")
+    issued, expires = utc(raw["issued_at"]), utc(raw["expires_at"])
+    if (not issued <= now < expires
+            or not timedelta(0) < expires - issued <= SLOT_WINDOW
+            or issued < utc(profile.approved_at)
+            or expires > utc(profile.valid_until)):
+        raise SupplyBlocked("EXPLORE_SLOT_EXPIRED")
+    profile.validate_time(now)
+    return Slot(**raw)
+
+
+def _read_slot(profile, role):
+    with base._root_file(base.CONTROL / "explore-slot.json") as stream:
+        return parse_slot(
+            base._json(base._bounded(stream)), profile, role, base.now_utc(),
+        )
+
+
+def _assert_current(profile, slot):
+    if (base._read_explore_profile() != profile
+            or _read_slot(profile, slot.role) != slot):
+        raise SupplyBlocked("EXPLORE_APPROVAL_OR_SLOT_CHANGED")
+
+
+def _adapter(slot):
+    client = base._searchapi_client(slot.role, explore_root=slot.root)
+    resolver = ExploreEvidenceResolver(
+        slot.root,
+        wikidata_factory=lambda: base._wikidata_client(slot.role, explore=True),
+        igdb_query=(
+            base._igdb_query(slot.role, explore_only=True)
+            if slot.root == "GAME" else None
+        ),
+    )
+    return ExploreReviewAdapter(
+        slot.root, fetch=client.explore_topics, resolve=resolver.resolve,
+    )
+
+
+def _envelope(batch, slot):
+    return {
+        "slot": slot.ordinal, "root": slot.root,
+        "observed_at": batch.observed_at.isoformat(),
+        "items": [asdict(item) for item in batch.items],
+    }
+
+
+def _preview(raw, slot):
+    if (type(raw) is not dict or set(raw) != {
+            "slot", "root", "observed_at", "items",
+        } or type(raw["slot"]) is not int or raw["slot"] != slot.ordinal
+            or raw["root"] != slot.root or type(raw["items"]) is not list
+            or not 1 <= len(raw["items"]) <= 5):
+        raise SupplyBlocked("EXPLORE_ENVELOPE_INVALID")
+    items = []
+    for row in raw["items"]:
+        if (type(row) is not dict or set(row) != {"topic", "evidence"}
+                or type(row["topic"]) is not dict
+                or type(row["evidence"]) is not dict
+                or set(row["topic"]) != set(Topic.__dataclass_fields__)
+                or set(row["evidence"]) != set(SubjectEvidence.__dataclass_fields__)):
+            raise SupplyBlocked("EXPLORE_ENVELOPE_INVALID")
+        topic = Topic(**row["topic"])
+        evidence = SubjectEvidence(**row["evidence"])
+        if (any(type(getattr(topic, field)) is not str
+                for field in ("topic_id", "title", "kind", "group"))
+                or not re.fullmatch(r"/[mg]/[A-Za-z0-9_]{1,96}", topic.topic_id)
+                or topic.group not in {"rising", "top"}
+                or type(topic.position) is not int or not 1 <= topic.position <= 100
+                or type(topic.score) is not int or not 0 <= topic.score <= 10**9
+                or any(type(value) is not str for value in asdict(evidence).values())):
+            raise SupplyBlocked("EXPLORE_ENVELOPE_INVALID")
+        items.append(ReviewedTopic(topic, evidence))
+    return ReviewBatch(slot.root, utc(raw["observed_at"]), tuple(items))
+
+
+def _write_field(profile, slot, field, journal):
+    """Run under the shared approval/revocation lock and exact protected slot."""
+    if (slot.role != "write" or field.root != slot.root
+            or field.slot != slot.ordinal):
+        raise SupplyBlocked("EXPLORE_SLOT_MISMATCH")
+    _assert_current(profile, slot)
+    journal.check_ready()
+    engine = base._make_engine(profile)
+    attempt, digest = uuid4().hex, field.digest
+    claimed = False
+    state, counts = "COMMIT_UNKNOWN", None
+    try:
+        with engine.connect() as conn:
+            base._verify_session(conn, profile, explore=True)
+            conn.rollback()
+            conn.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            conn.exec_driver_sql("START TRANSACTION")
+            if conn.exec_driver_sql("SELECT @@in_transaction").scalar_one() != 1:
+                raise SupplyBlocked("TRANSACTION_NOT_ACTIVE")
+            _assert_current(profile, slot)
+            journal.claim(field.batch_id, digest, attempt)
+            claimed = True
+            try:
+                base._verify_session(conn, profile, explore=True)
+                _assert_current(profile, slot)
+                counts = _stage_field(conn, field, lock=True)
+                _assert_current(profile, slot)
+            except Exception:
+                conn.rollback()
+                state = "ROLLED_BACK"
+            else:
+                conn.commit()
+                state = "COMMITTED"
+    except Exception:
+        if not claimed:
+            raise SupplyBlocked("EXPLORE_PREWRITE_HOLD") from None
+        state = "COMMIT_UNKNOWN"
+    finally:
+        engine.dispose()
+    if claimed:
+        journal.finish(field.batch_id, digest, attempt, state)
+    if state != "COMMITTED":
+        return {"status": "HOLD", "reason": state}
+    return {"status": "COMMITTED", **asdict(counts)}
+
+
+def run_role(profile, slot, raw=None):
+    _assert_current(profile, slot)
+    if slot.role == "collect":
+        batch = _adapter(slot).collect(base.now_utc())
+        _assert_current(profile, slot)
+        if not batch.items:
+            return {"status": "NO_ELIGIBLE_CANDIDATE"}
+        return {"status": "REVIEW", "preview": _envelope(batch, slot)}
+    journal = base.OperationalJournal(profile)
+    journal.check_ready()
+    preview = _preview(raw, slot)
+    fresh = _adapter(slot).verify(preview, base.now_utc())
+    _assert_current(profile, slot)
+    if not fresh.items:
+        return {"status": "NO_ELIGIBLE_CANDIDATE"}
+    field = project_field(fresh, slot=slot.ordinal, now=base.now_utc())
+    return _write_field(profile, slot, field, journal)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("role", choices=("collect", "write"))
+    args = parser.parse_args()
+    try:
+        with base.approved_cycle(args.role, explore=True) as profile:
+            slot = _read_slot(profile, args.role)
+            raw = (
+                base._json(base._bounded(sys.stdin.buffer))
+                if args.role == "write" else None
+            )
+            result = run_role(profile, slot, raw)
+    except (RateLimited, WikidataRateLimited) as exc:
+        result = {
+            "status": "HOLD", "reason": "RATE_LIMITED",
+            "retry_not_before": exc.retry_not_before,
+        }
+    except Exception:
+        # No raw exceptions or upstream content in operational diagnostics.
+        result = {"status": "HOLD", "reason": "EXPLORE_OPERATION_BLOCKED"}
+    print(json.dumps(result, ensure_ascii=False))
+    return 0 if result["status"] in {
+        "REVIEW", "COMMITTED", "NO_ELIGIBLE_CANDIDATE",
+    } else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

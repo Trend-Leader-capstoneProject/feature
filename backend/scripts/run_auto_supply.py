@@ -13,7 +13,7 @@ import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
@@ -70,7 +70,11 @@ from app.trend_collection.supply_adapter import (
     bind_snapshot,
     utc,
 )
-from app.trend_collection.wikidata_client import WikidataClient, WikidataRateLimited
+from app.trend_collection.wikidata_client import (
+    ExploreWikidataClient,
+    WikidataClient,
+    WikidataRateLimited,
+)
 from scripts.ap3_writer_journal import JournalBlocked, SyntheticJournal
 from scripts.ap3_writer_observation import check_table_grants
 from scripts.ap3_writer_transaction import _category_id, insert_trend_item
@@ -80,6 +84,8 @@ VERSION = "AUTO_V1"
 CONTROL = Path("/etc/trend-leader/auto-supply")
 JOURNAL_PATH = Path("/var/lib/trend-leader/auto-supply/journal.sqlite3")
 MAX_INPUT = 65536
+EXPLORE_SOURCE_ID = "searchapi-kr-explore"
+EXPLORE_SCOPE = "SEARCHAPI_KR_EXPLORE_TOPICS_V1"
 RIGHTS = {"access": "ALLOWED", "storage": "ALLOWED", "display": "ALLOWED",
           "ai_transfer": "DENIED"}
 
@@ -107,6 +113,7 @@ class ApprovedSource:
     rights_ref: str
     article_rules: tuple[ArticleLinkRule, ...] = ()
     evidence_rights_ref: str | None = None
+    game_rights_ref: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,7 +166,7 @@ class ApprovedProfile:
             raise SupplyBlocked("APPROVAL_OUTSIDE_VALIDITY")
 
 
-def parse_profile(raw, now: datetime) -> ApprovedProfile:
+def parse_profile(raw, now: datetime, *, explore=False) -> ApprovedProfile:
     """Schema/meaning check only. Trust comes from protected file + principal."""
     if type(raw) is not dict or raw.get("enabled") is not True:
         raise SupplyBlocked("OPERATION_DISABLED")
@@ -171,10 +178,26 @@ def parse_profile(raw, now: datetime) -> ApprovedProfile:
     sources = raw["sources"]
     if type(sources) is not list or not 1 <= len(sources) <= len(ADAPTERS):
         raise SupplyBlocked("SOURCE_SCOPE_NOT_APPROVED")
+    if explore and len(sources) != 1:
+        raise SupplyBlocked("EXPLORE_EXCLUSIVE_SCOPE_REQUIRED")
     approved = []
     for entry in sources:
         if type(entry) is not dict:
             raise SupplyBlocked("SOURCE_SCOPE_NOT_APPROVED")
+        if explore:
+            if (set(entry) != {
+                    "source_id", "scope", "rights", "rights_ref",
+                    "evidence_rights_ref", "game_rights_ref",
+                } or entry["source_id"] != EXPLORE_SOURCE_ID
+                    or entry["scope"] != EXPLORE_SCOPE
+                    or entry["rights"] != RIGHTS):
+                raise SupplyBlocked("SOURCE_SCOPE_NOT_APPROVED")
+            approved.append(ApprovedSource(
+                EXPLORE_SOURCE_ID, EXPLORE_SCOPE, entry["rights_ref"],
+                evidence_rights_ref=entry["evidence_rights_ref"],
+                game_rights_ref=entry["game_rights_ref"],
+            ))
+            continue
         related = (
             entry.get("source_id") == INTEREST_SOURCE_ID
             and entry.get("scope") in {
@@ -251,6 +274,13 @@ def parse_profile(raw, now: datetime) -> ApprovedProfile:
         if (not isinstance(value, str) or not 1 <= len(value.strip()) <= 500
                 or value.strip().upper() in {"PASS", "TRUE", "ALLOWED", "TODO"}):
             raise SupplyBlocked("APPROVAL_EVIDENCE_MISSING")
+    if explore:
+        for value in (approved[0].evidence_rights_ref, approved[0].game_rights_ref):
+            if (not isinstance(value, str) or not 1 <= len(value.strip()) <= 500
+                    or value.strip().upper() in {"PASS", "TRUE", "ALLOWED", "TODO"}):
+                raise SupplyBlocked("APPROVAL_EVIDENCE_MISSING")
+        if utc(profile.valid_until) - utc(profile.approved_at) > timedelta(days=28):
+            raise SupplyBlocked("EXPLORE_APPROVAL_WINDOW_INVALID")
     profile.validate_time(now)
     return profile
 
@@ -283,7 +313,7 @@ def _bounded(stream):
     return data
 
 
-def _igdb_query(role: str, *, include_cover=False):
+def _igdb_query(role: str, *, include_cover=False, explore_only=False):
     """Bind a fresh IGDB client to only the currently executing Linux role."""
     if role not in {"collect", "write"} or (include_cover and role != "write"):
         raise SupplyBlocked("IGDB_EXECUTION_ROLE_INVALID")
@@ -307,6 +337,7 @@ def _igdb_query(role: str, *, include_cover=False):
         return IgdbClient(
             credentials["client_id"], credentials["client_secret"],
             **({"include_cover": True} if include_cover else {}),
+            **({"explore_only": True} if explore_only else {}),
         ).query
     except IgdbClientError:
         raise SupplyBlocked("IGDB_CREDENTIALS_INVALID") from None
@@ -314,6 +345,7 @@ def _igdb_query(role: str, *, include_cover=False):
 
 def _searchapi_client(
     role: str = "collect", *, trending_only=False, trending_then_news=False,
+    explore_root=None,
 ):
     """Read only the current role's root-owned, group-readable key file."""
     if role not in {"collect", "write"} or (trending_then_news and role != "write"):
@@ -335,12 +367,13 @@ def _searchapi_client(
             credentials["api_key"],
             **({"trending_only": True} if trending_only else {}),
             **({"trending_then_news": True} if trending_then_news else {}),
+            **({"explore_root": explore_root} if explore_root is not None else {}),
         )
     except SearchApiClientError:
         raise SupplyBlocked("SEARCHAPI_CREDENTIALS_INVALID") from None
 
 
-def _wikidata_client(role: str):
+def _wikidata_client(role: str, *, explore=False):
     if role not in {"collect", "write"}:
         raise SupplyBlocked("WIKIDATA_EXECUTION_ROLE_INVALID")
     try:
@@ -354,7 +387,8 @@ def _wikidata_client(role: str):
         raise SupplyBlocked("WIKIDATA_CONTACT_UNAVAILABLE") from None
     if type(config) is not dict or set(config) != {"contact"}:
         raise SupplyBlocked("WIKIDATA_CONTACT_INVALID")
-    return WikidataClient(config["contact"])
+    client = ExploreWikidataClient if explore else WikidataClient
+    return client(config["contact"])
 
 
 def _interest_topics():
@@ -421,7 +455,7 @@ def _operational_adapter(source: ApprovedSource, role: str):
 
 
 @contextmanager
-def approved_cycle(role: str) -> Iterator[ApprovedProfile]:
+def approved_cycle(role: str, *, explore=False) -> Iterator[ApprovedProfile]:
     """Single-host lock shared with the independent approval/revocation operator."""
     if sys.platform != "linux" or os.geteuid() == 0 or os.getuid() != os.geteuid():
         raise SupplyBlocked("PROTECTED_LINUX_PRINCIPAL_REQUIRED")
@@ -431,7 +465,7 @@ def approved_cycle(role: str) -> Iterator[ApprovedProfile]:
     # Administrator must keep this inode stable and use the same lock for changes.
     with _root_file(CONTROL / "control.lock") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        profile = _read_profile()
+        profile = _read_explore_profile() if explore else _read_profile()
         uid = profile.collector_uid if role == "collect" else profile.writer_uid
         if role not in {"collect", "write"} or os.geteuid() != uid:
             raise SupplyBlocked("EXECUTION_PRINCIPAL_MISMATCH")
@@ -441,6 +475,11 @@ def approved_cycle(role: str) -> Iterator[ApprovedProfile]:
 def _read_profile():
     with _root_file(CONTROL / "approval.json") as stream:
         return parse_profile(_json(_bounded(stream)), now_utc())
+
+
+def _read_explore_profile():
+    with _root_file(CONTROL / "approval.json") as stream:
+        return parse_profile(_json(_bounded(stream)), now_utc(), explore=True)
 
 
 def _assert_current(profile: ApprovedProfile, snapshot: PersistableSnapshot):
@@ -500,7 +539,7 @@ def _make_engine(profile: ApprovedProfile):
                                        "read_timeout": 30, "write_timeout": 30})
 
 
-def _verify_session(conn: Connection, profile: ApprovedProfile):
+def _verify_session(conn: Connection, profile: ApprovedProfile, *, explore=False):
     database, account, role, version = conn.exec_driver_sql(
         "SELECT DATABASE(), CURRENT_USER(), CURRENT_ROLE(), VERSION()"
     ).one()
@@ -511,6 +550,7 @@ def _verify_session(conn: Connection, profile: ApprovedProfile):
         conn.exec_driver_sql("SHOW GRANTS").scalars().all(),
         profile.database, profile.current_user,
         related_articles=profile.related_articles_enabled,
+        **({"explore": True} if explore else {}),
     )
     if conn.exec_driver_sql("SHOW GRANTS FOR PUBLIC").all():
         raise SupplyBlocked("PUBLIC_GRANTS_PRESENT")
