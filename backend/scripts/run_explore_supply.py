@@ -16,7 +16,11 @@ from uuid import uuid4
 
 from app.trend_collection.godot_release_collector import RateLimited
 from app.trend_collection.publication_policy import _digest
-from app.trend_collection.searchapi_explore import CATEGORIES, Topic
+from app.trend_collection.searchapi_explore import (
+    CATEGORIES,
+    INITIAL_MAX_CYCLES,
+    Topic,
+)
 from app.trend_collection.searchapi_explore_adapter import (
     ExploreReviewAdapter,
     ReviewBatch,
@@ -47,7 +51,7 @@ class Slot:
 def parse_slot(raw, profile, role, now):
     if (type(raw) is not dict or set(raw) != set(Slot.__dataclass_fields__)
             or type(raw["ordinal"]) is not int
-            or not 1 <= raw["ordinal"] < 10**18
+            or not 1 <= raw["ordinal"] <= INITIAL_MAX_CYCLES
             or type(raw["launcher_pid"]) is not int
             or not 1 < raw["launcher_pid"] < 2**31
             or type(raw["root"]) is not str or raw["root"] not in CATEGORIES

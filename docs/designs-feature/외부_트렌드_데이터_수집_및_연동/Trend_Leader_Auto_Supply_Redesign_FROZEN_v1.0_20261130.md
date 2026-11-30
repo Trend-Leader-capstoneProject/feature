@@ -43,3 +43,7 @@ Explore KR RELATED_TOPICS now 7-d 6/6 성공: Top 146, Rising 138, 분야별 uni
 ## 근거
 
 SearchApi 공식 계약 https://www.searchapi.io/docs/google-trends, https://www.searchapi.io/docs/parameters/google-trends/categories, Google 재사용 https://support.google.com/trends/answer/4365538, SearchApi https://www.searchapi.io/legal/terms. 출처 표기 안내와 제3자 권리 구분; 신규 이용범위 및 보존/삭제 검토는 운영 전 필수. 승인된 초안 v0.1 EXP-01~13 기반.
+
+## 운영 예산 개정 — 2026-11-30 (EXP-03 초기 실증 제한)
+
+사용자 WSL 운영 전환 승인 후 SearchApi 잔여 69 Credits 확인. 초기 WSL 실증은 최대 4개 Cycle(A/B/A/B), Cycle당 6회 선예약, 총 최대 24 SearchApi 요청. EXP-02 12h, EXP-09 48h, 독립 Writer 및 기존 승인 만료/Cooldown 유지. 보호 상태의 기존 ordinal을 선예약 카운터로 사용하며 empty/부분 성공/실패도 6회 차감(실제 소비량과 구분), 실행 전 원자적 저장, 재시작/Commit Unknown 시 자동 재실행 금지, 5번째 Cycle 및 슬롯 차단. 초기화 반복·상태 되돌리기·임의 상한 확대 금지. 잔여 45 Credits는 보고 시점의 예비분이며 실제 계정 잔여량 보장 아님. WSL과 Lightsail 동시 운영 금지, 후속 시연 예산은 별도 승인 및 계정 잔여량 확인. 기존 양 환경 Timer 중지 확인; 운영 적용 전 최신 CI/새 배포본/권한 검증 필요. 이 개정은 신규 외부 서비스·Lightsail 활성화·dev merge 승인 아님.

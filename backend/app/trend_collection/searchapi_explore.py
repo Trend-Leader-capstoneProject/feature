@@ -11,6 +11,9 @@ CATEGORIES = {
 }
 GROUPS = (("IT_DIGITAL", "GAME", "ENTERTAINMENT"),
           ("FOOD", "FASHION", "BEAUTY"))
+INITIAL_MAX_CYCLES = 4
+# One SearchApi request per role, two roles per root, three roots per cycle.
+SEARCHAPI_CYCLE_RESERVATION = 6
 MAX_ROWS = 100
 MAX_SELECTED = 5
 MAX_TOP = 2

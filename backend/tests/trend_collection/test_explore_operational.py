@@ -59,7 +59,7 @@ def test_explore_scope_not_accepted_in_legacy():
 
 
 @pytest.mark.parametrize("change", [
-    {"ordinal": True}, {"root": "OTHER"}, {"role": "collect"},
+    {"ordinal": True}, {"ordinal": 5}, {"root": "OTHER"}, {"role": "collect"},
     {"approval_digest": "0" * 64}, {"expires_at": NOW.isoformat()},
     {"launcher_pid": True}, {"launcher_pid": 1},
 ])

@@ -11,14 +11,17 @@ from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 
 from app.trend_collection.publication_policy import _digest
-from app.trend_collection.searchapi_explore import GROUPS
+from app.trend_collection.searchapi_explore import (
+    GROUPS,
+    INITIAL_MAX_CYCLES,
+    SEARCHAPI_CYCLE_RESERVATION,
+)
 from app.trend_collection.supply_adapter import utc
 from scripts import auto_supply_control as legacy, run_auto_supply as base
 
 INTERVAL = 12 * 3600
 RATE_BACKOFF = 6 * 3600
 CHILD_TIMEOUT = 270
-MAX_ORDINAL = 10**18 - 1
 STATE_NAME = "explore-scheduler-state.json"
 SLOT_NAME = "explore-slot.json"
 TERMINAL = frozenset({"COMMITTED", "EMPTY", "COLLECT_HOLD", "ROLLED_BACK", "RATE"})
@@ -48,7 +51,7 @@ def validate_state(raw, profile):
             or type(raw["pending"]) is not bool
             or type(raw["next_group"]) is not int or raw["next_group"] not in (0, 1)
             or type(raw["ordinal"]) is not int
-            or not 0 <= raw["ordinal"] <= MAX_ORDINAL
+            or not 0 <= raw["ordinal"] <= INITIAL_MAX_CYCLES
             or any(type(raw[k]) is not int or raw[k] < 0
                    for k in ("not_before", "last_clock", "rate_failures"))
             or raw["rate_failures"] > 3
@@ -130,15 +133,20 @@ def cycle(profile, path, state, *, invoke, clock=time.time,
     if state["pending"]:
         return {"status": "HOLD", "reason": "EXPLORE_INVESTIGATION_REQUIRED"}
     now = _stamp(clock, state["last_clock"])
+    if state["ordinal"] >= INITIAL_MAX_CYCLES:
+        return {
+            "status": "HOLD", "reason": "EXPLORE_BUDGET_EXHAUSTED",
+            "reserved_requests": state["ordinal"] * SEARCHAPI_CYCLE_RESERVATION,
+            "remaining_cycles": 0,
+        }
     if now < state["not_before"]:
         return {"status": "HOLD", "reason": "EXPLORE_COOLDOWN"}
-    if state["ordinal"] >= MAX_ORDINAL:
-        raise RuntimeError("EXPLORE_ORDINAL_EXHAUSTED")
     group = state["next_group"]
     work = {**state, "ordinal": state["ordinal"] + 1, "pending": True,
             "last_clock": now, "outcomes": []}
-    # Claim entire cycle before any external request. No restart/replay of a
-    # pending cycle, even if no DML occurred.
+    # Persist the ordinal before any external request. Each claimed cycle
+    # irreversibly reserves six requests, including empty/partial/failed ones.
+    # No restart/replay of a pending cycle, even if no DML occurred.
     persist(path, work)
     rate = False
     deadline = None
@@ -178,13 +186,19 @@ def cycle(profile, path, state, *, invoke, clock=time.time,
         "next_group": group if hold else 1 - group, "rate_failures": failures,
     }
     persist(path, final)
+    budget = {
+        "reserved_requests": final["ordinal"] * SEARCHAPI_CYCLE_RESERVATION,
+        "remaining_cycles": INITIAL_MAX_CYCLES - final["ordinal"],
+    }
     if rate:
         return {"status": "HOLD", "reason": "RATE_LIMITED",
-                "retry_not_before": not_before, "outcomes": final["outcomes"]}
+                "retry_not_before": not_before, "outcomes": final["outcomes"],
+                **budget}
     partial = any(row["status"] not in {"COMMITTED", "EMPTY"}
                   for row in final["outcomes"])
     return {"status": "PARTIAL" if partial else "COMPLETED",
-            "outcomes": final["outcomes"], "next_group": final["next_group"]}
+            "outcomes": final["outcomes"], "next_group": final["next_group"],
+            **budget}
 
 
 @contextmanager
@@ -203,6 +217,8 @@ def _read_record(path):
 
 def _issue(profile, ordinal, root, role):
     """Only the administrator under the shared control lock issues slots."""
+    if type(ordinal) is not int or not 1 <= ordinal <= INITIAL_MAX_CYCLES:
+        raise RuntimeError("EXPLORE_BUDGET_EXHAUSTED")
     with _control_lock():
         if base._read_explore_profile() != profile:
             raise RuntimeError("EXPLORE_APPROVAL_CHANGED")

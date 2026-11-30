@@ -189,3 +189,70 @@ def test_elapsed_valid_rate_deadline_respects_normal_cooldown():
     )
     assert not writes[-1]["pending"]
     assert writes[-1]["not_before"] == NOW + 12 * 3600
+
+
+def test_four_cycle_reservation_survives_restart_and_blocks_fifth():
+    writes, persist = recorder()
+
+    def invoke(profile, ordinal, root, role, preview=None):
+        assert writes[-1]["ordinal"] == ordinal
+        assert writes[-1]["pending"]
+        if role == "collect":
+            return 0, {"status": "REVIEW", "preview": {
+                "root": root, "slot": ordinal, "items": [{}],
+            }}
+        return 0, {"status": "COMMITTED", "inserted": 1,
+                   "refreshed": 0, "skipped": 0}
+
+    child = Mock(side_effect=invoke)
+    current = state()
+    for ordinal in range(1, 5):
+        result = control.cycle(
+            Profile(), PATH, current, invoke=child,
+            clock=lambda: NOW + (ordinal - 1) * control.INTERVAL,
+            persist=persist,
+        )
+        assert result["status"] == "COMPLETED"
+        assert result["reserved_requests"] == ordinal * 6
+        assert result["remaining_cycles"] == 4 - ordinal
+        current = deepcopy(writes[-1])
+    assert child.call_count == 24
+    child.reset_mock()
+    result = control.cycle(
+        Profile(), PATH, current, invoke=child,
+        clock=lambda: NOW + 4 * control.INTERVAL, persist=persist,
+    )
+    assert result == {
+        "status": "HOLD", "reason": "EXPLORE_BUDGET_EXHAUSTED",
+        "reserved_requests": 24, "remaining_cycles": 0,
+    }
+    child.assert_not_called()
+
+
+def test_empty_cycles_still_reserve_budget():
+    writes, persist = recorder()
+    current = state()
+    for index in range(4):
+        result = control.cycle(
+            Profile(), PATH, current, invoke=empty,
+            clock=lambda: NOW + index * control.INTERVAL, persist=persist,
+        )
+        assert result["reserved_requests"] == (index + 1) * 6
+        current = deepcopy(writes[-1])
+    assert current["ordinal"] == 4
+
+
+def test_budget_reservation_failure_precedes_external_requests():
+    invoke = Mock()
+    persist = Mock(side_effect=OSError("fixture persistence failure"))
+    with pytest.raises(OSError):
+        control.cycle(
+            Profile(), PATH, state(), invoke=invoke,
+            clock=lambda: NOW, persist=persist,
+        )
+    invoke.assert_not_called()
+
+
+def test_out_of_budget_state_rejected():
+    with pytest.raises(RuntimeError, match="EXPLORE_STATE_INVALID"):
+        control.validate_state({**state(), "ordinal": 5}, Profile())
