@@ -8,8 +8,7 @@ import pytest
 
 from app.trend_collection.publication_policy import _digest
 from app.trend_collection.supply_adapter import SupplyBlocked
-from scripts import run_auto_supply as base
-from scripts import run_explore_supply as explore
+from scripts import run_auto_supply as base, run_explore_supply as explore
 from scripts.ap3_writer_isolation import IsolationError
 from scripts.ap3_writer_observation import check_table_grants
 
