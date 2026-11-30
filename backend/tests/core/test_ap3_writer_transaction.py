@@ -4,6 +4,7 @@ import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from threading import Barrier
 from unittest.mock import Mock
 from uuid import uuid4
@@ -13,6 +14,13 @@ from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import URL
 
 from app.trend_collection.publication_policy import synthetic_fixture_decision
+from app.trend_collection.searchapi_explore import Topic
+from app.trend_collection.searchapi_explore_adapter import (
+    ReviewBatch,
+    ReviewedTopic,
+    SubjectEvidence,
+)
+from app.trend_collection.searchapi_explore_snapshot import project_field
 from scripts.ap3_mariadb_fixture import _stage_policy_snapshot
 from scripts.ap3_writer_journal import JournalBlocked, SyntheticJournal
 from scripts.ap3_writer_transaction import (
@@ -23,6 +31,7 @@ from scripts.ap3_writer_transaction import (
     insert_trend_item,
     run_synthetic_batch,
 )
+from scripts.explore_writer_transaction import FieldCounts, run_synthetic_field
 from scripts.run_auto_supply import inspect_snapshot
 
 
@@ -312,3 +321,124 @@ def test_shared_active_insert_and_duplicate_query(engine):
         with pytest.raises(RuntimeError, match="SOURCE_IDENTITY_COLLISION"):
             inspect_snapshot(conn, replace(item, source_key="different"))
     assert counts(engine) == (1, 1, 1)
+
+
+EXPLORE_NOW = datetime(2026, 11, 30, 9, tzinfo=UTC)
+
+
+def explore_batch(now=EXPLORE_NOW, *, entries=((1, 1), (2, 2)), group="rising"):
+    rows = []
+    for topic_id, entity_id in entries:
+        title = f"Fixture Language {topic_id}"
+        topic = Topic(
+            f"/m/fixture{topic_id}", title, "Programming language",
+            group, topic_id, 10,
+        )
+        evidence = SubjectEvidence(
+            topic.topic_id, title, topic.kind, "IT_DIGITAL", "소프트웨어·앱",
+            f"wikidata:Q{entity_id}", "a" * 64,
+        )
+        rows.append(ReviewedTopic(topic, evidence))
+    return ReviewBatch("IT_DIGITAL", now, tuple(rows))
+
+
+def test_explore_insert_refresh_and_duplicate_slot(engine, journal):
+    log, path = journal
+    batch = explore_batch()
+    first = run_synthetic_field(engine, log, batch, slot=1, now=EXPLORE_NOW)
+    assert first.status == "COMMITTED"
+    assert first.counts == FieldCounts(inserted=2)
+    with engine.connect() as conn:
+        original = conn.exec_driver_sql(
+            "SELECT trend_id, first_collected_at FROM trends ORDER BY trend_id",
+        ).all()
+    later = EXPLORE_NOW + timedelta(days=1)
+    refreshed = run_synthetic_field(
+        engine, log, explore_batch(later, group="top"), slot=2, now=later,
+    )
+    assert refreshed.status == "COMMITTED"
+    assert refreshed.counts == FieldCounts(refreshed=2)
+    assert counts(engine) == (2, 2, 2)
+    assert state(path) == [("COMMITTED",), ("COMMITTED",)]
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql(
+            "SELECT trend_id, first_collected_at FROM trends ORDER BY trend_id",
+        ).all() == original
+        rows = conn.exec_driver_sql(
+            "SELECT last_collected_at, collected_at, summary "
+            "FROM trends JOIN trend_sources USING (trend_id)"
+        ).all()
+        assert all(
+            datetime.fromisoformat(row[0]) == later.replace(tzinfo=None)
+            and row[0] == row[1] and "인기 검색 주제" in row[2] for row in rows
+        )
+    with pytest.raises(JournalBlocked, match="JOURNAL_BATCH_ALREADY_ATTEMPTED"):
+        run_synthetic_field(engine, log, explore_batch(later), slot=2, now=later)
+
+
+def test_explore_hidden_and_entity_collision_not_overwritten(engine, journal):
+    log, _ = journal
+    batch = explore_batch(entries=((1, 1),))
+    assert run_synthetic_field(
+        engine, log, batch, slot=1, now=EXPLORE_NOW,
+    ).counts == FieldCounts(inserted=1)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE trends SET status='HIDDEN'")
+    later = EXPLORE_NOW + timedelta(days=1)
+    for slot, entries in enumerate((((1, 1),), ((1, 2),), ((3, 1),)), 2):
+        result = run_synthetic_field(
+            engine, log, explore_batch(later, entries=entries),
+            slot=slot, now=later,
+        )
+        assert result.counts == FieldCounts(skipped=1)
+    assert counts(engine) == (1, 1, 1)
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql("SELECT status FROM trends").scalar_one() == (
+            "HIDDEN"
+        )
+
+
+def test_explore_refresh_and_insert_rollback_as_one_field(engine, journal):
+    log, path = journal
+    batch = explore_batch(entries=((1, 1),))
+    run_synthetic_field(engine, log, batch, slot=1, now=EXPLORE_NOW)
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            "CREATE TRIGGER fail_explore BEFORE INSERT ON trend_category_map "
+            "BEGIN SELECT RAISE(ABORT, 'fixture fault'); END"
+        )
+    later = EXPLORE_NOW + timedelta(days=1)
+    result = run_synthetic_field(
+        engine, log, explore_batch(later), slot=2, now=later,
+    )
+    assert result.status == "ROLLED_BACK"
+    assert counts(engine) == (1, 1, 1)
+    assert state(path) == [("COMMITTED",), ("ROLLED_BACK",)]
+    with engine.connect() as conn:
+        assert datetime.fromisoformat(conn.exec_driver_sql(
+            "SELECT collected_at FROM trend_sources",
+        ).scalar_one()) == EXPLORE_NOW.replace(tzinfo=None)
+
+
+def test_explore_snapshot_binding_and_slot_identity():
+    batch = explore_batch()
+    field = project_field(batch, slot=1, now=EXPLORE_NOW)
+    assert len(field.batch_id) <= 80
+    assert field.items[0].external_id.endswith(":wikidata:Q1")
+    assert len(field.items[0].source_key) == 64
+    assert field.batch_id != project_field(
+        batch, slot=2, now=EXPLORE_NOW,
+    ).batch_id
+
+
+def test_explore_operational_target_rejected_before_connection(journal):
+    log, path = journal
+    engine = Mock()
+    engine.url = URL.create("mysql+pymysql", host="127.0.0.1", port=3309,
+                            database="trend_leader")
+    result = run_synthetic_field(
+        engine, log, explore_batch(), slot=1, now=EXPLORE_NOW,
+    )
+    assert result.status == "BLOCKED_NON_SYNTHETIC_TARGET"
+    engine.connect.assert_not_called()
+    assert state(path) == []
