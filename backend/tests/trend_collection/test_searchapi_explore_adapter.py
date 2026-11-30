@@ -63,7 +63,7 @@ def test_no_evidence_and_budget():
         "IT_DIGITAL", fetch=lambda: response(range(1, 10)), resolve=resolve,
     )
     assert not adapter.collect(NOW).items
-    assert resolve.call_count == 5
+    assert resolve.call_count == 6
 
 
 def test_expired_preview_fails_before_request():
@@ -95,3 +95,28 @@ def test_game_binding_missing_is_not_eligible():
     with pytest.raises(ExploreError, match="EXPLORE_GAME_BINDING_INVALID"):
         game_lookup_query(True)
     assert game_lookup_query(123).endswith("where id = (123); limit 1;")
+
+
+def test_top_scan_skips_nonmatching_rows_and_reserves_attempts():
+    data = response(range(1, 10))
+    data["related_topics"]["top"] = [
+        {"id": "/m/no", "title": "Not Tech", "type": "Soccer club",
+         "position": 1, "value": "100", "extracted_value": 100},
+        {"id": "/m/no2", "title": "Meaning", "type": "Topic",
+         "position": 2, "value": "99", "extracted_value": 99},
+        *[
+            {"id": f"/m/t{i}", "title": f"Phone T{i}", "type": "Smartphone",
+             "position": i + 3, "value": "98", "extracted_value": 98}
+            for i in range(3)
+        ],
+    ]
+    resolve = Mock(side_effect=lambda topic, root: (
+        evidence(topic, root) if topic.group == "top" else None
+    ))
+    adapter = ExploreReviewAdapter(
+        "IT_DIGITAL", fetch=lambda: data, resolve=resolve,
+    )
+    selected = adapter.collect(NOW)
+    assert len(selected.items) == 2
+    assert all(item.topic.group == "top" for item in selected.items)
+    assert resolve.call_count == 8

@@ -82,6 +82,9 @@ class WikidataClient:
             "props": "labels|aliases|claims|sitelinks", "languages": "ko|en",
             "sitefilter": "kowiki", "format": "json", "maxlag": 5,
         })
+        return self._request(query, require_success=True)
+
+    def _request(self, query: str, *, require_success: bool) -> dict:
         request = Request(
             f"{ENDPOINT}?{query}",
             headers={
@@ -147,8 +150,60 @@ class WikidataClient:
             if type(error) is dict and error.get("code") == "maxlag":
                 raise WikidataRateLimited("WIKIDATA_MAXLAG", headers, self._clock())
             raise SupplyBlocked("WIKIDATA_API_ERROR")
-        if "warnings" in payload or type(payload.get("success")) is not int or (
-            payload["success"] != 1
-        ):
+        if "warnings" in payload or (require_success and (
+            type(payload.get("success")) is not int or payload["success"] != 1
+        )):
             raise SupplyBlocked("WIKIDATA_RESPONSE_INVALID")
         return payload
+
+
+class ExploreWikidataClient(WikidataClient):
+    """Separate, one-topic reverse-ID lookup; at most two HTTP requests."""
+
+    def get_entity(self, title: str) -> dict:
+        raise SupplyBlocked("WIKIDATA_EXPLORE_MODE_REQUIRED")
+
+    def find_topic(self, topic_id: str) -> dict | None:
+        if type(topic_id) is not str or not re.fullmatch(
+            r"/[mg]/[A-Za-z0-9_]{1,96}", topic_id,
+        ):
+            raise SupplyBlocked("WIKIDATA_TOPIC_ID_INVALID")
+        if self._used:
+            raise SupplyBlocked("WIKIDATA_REQUEST_BUDGET")
+        self._used = True
+        prop = "P646" if topic_id.startswith("/m/") else "P2671"
+        result = self._request(urlencode({
+            "action": "query", "list": "search", "srnamespace": 0,
+            "srsearch": f"haswbstatement:{prop}={topic_id}",
+            "srlimit": 2, "srinfo": "totalhits", "srprop": "",
+            "format": "json", "maxlag": 5,
+        }), require_success=False)
+        query = result.get("query")
+        if type(query) is not dict:
+            raise SupplyBlocked("WIKIDATA_SEARCH_RESPONSE_INVALID")
+        info, rows = query.get("searchinfo"), query.get("search")
+        if (type(info) is not dict or type(info.get("totalhits")) is not int
+                or info["totalhits"] < 0 or type(rows) is not list
+                or len(rows) > 2):
+            raise SupplyBlocked("WIKIDATA_SEARCH_RESPONSE_INVALID")
+        if "continue" in result or info["totalhits"] != 1 or len(rows) != 1:
+            return None
+        row = rows[0]
+        if (type(row) is not dict or row.get("ns") != 0
+                or type(row.get("title")) is not str
+                or not re.fullmatch(r"Q[1-9][0-9]{0,19}", row["title"])):
+            raise SupplyBlocked("WIKIDATA_SEARCH_RESPONSE_INVALID")
+        qid = row["title"]
+        detail = self._request(urlencode({
+            "action": "wbgetentities", "ids": qid,
+            "props": "labels|aliases|claims", "languages": "ko|en",
+            "format": "json", "maxlag": 5,
+        }), require_success=True)
+        entities = detail.get("entities")
+        if type(entities) is not dict or set(entities) != {qid}:
+            raise SupplyBlocked("WIKIDATA_RESPONSE_INVALID")
+        entity = entities[qid]
+        if (type(entity) is not dict or entity.get("id") != qid
+                or entity.get("type") != "item" or "missing" in entity):
+            raise SupplyBlocked("WIKIDATA_RESPONSE_INVALID")
+        return entity

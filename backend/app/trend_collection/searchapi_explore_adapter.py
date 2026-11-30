@@ -23,9 +23,10 @@ from app.trend_collection.searchapi_explore import (
 )
 
 MAX_PREVIEW_AGE = timedelta(minutes=10)
-# At most one field per role instance. A field may have up to five
-# independent subject-evidence attempts, including clean misses.
-MAX_EVIDENCE_ATTEMPTS = 5
+# Staging bound, not an activated operational budget. Reserve two
+# opportunities for Top if Rising does not fill the five slots.
+MAX_EVIDENCE_ATTEMPTS = 8
+MAX_RISING_ATTEMPTS = 6
 _DIGEST = re.compile(r"[a-f0-9]{64}\Z")
 
 
@@ -92,7 +93,10 @@ def _matches(topic, root, evidence):
                 })
     if proposal.category is None:
         return False
-    return proposal.category == (root, evidence.child)
+    return proposal.category == (root, evidence.child) or (
+        proposal.category == (root, "기타")
+        and evidence.child in {"한식", "중식", "일식", "양식", "드라마", "예능"}
+    )
 
 
 def game_evidence(topic, rows, *, expected_id):
@@ -153,20 +157,28 @@ class ExploreReviewAdapter:
 
     def _resolve_items(self, report, candidates):
         evidence_by_id = {}
-        attempts = 0
+        attempted_ids = set()
+        attempts = rising_attempts = top_count = 0
         for item in candidates:
+            if len(evidence_by_id) == MAX_SELECTED:
+                break
             if (item.topic_id in report.conflicting_ids
-                    or item.topic_id in evidence_by_id
-                    or classify_topic(item, root=self._root).reason in {
-                        "GENERIC_TOPIC", "CATEGORY_CONFLICT",
-                    }):
+                    or item.topic_id in attempted_ids
+                    or classify_topic(item, root=self._root).category is None):
                 continue
             if attempts == MAX_EVIDENCE_ATTEMPTS:
                 break
+            if item.group == "rising" and rising_attempts == MAX_RISING_ATTEMPTS:
+                continue
+            if item.group == "top" and top_count == 2:
+                continue
+            attempted_ids.add(item.topic_id)
             attempts += 1
+            rising_attempts += int(item.group == "rising")
             evidence = self._resolve(item, self._root)
             if _matches(item, self._root, evidence):
                 evidence_by_id[item.topic_id] = evidence
+                top_count += int(item.group == "top")
         # Exact entity duplication: withhold both rather than choose by rank.
         counts = {}
         for evidence in evidence_by_id.values():
@@ -179,9 +191,9 @@ class ExploreReviewAdapter:
     def collect(self, now):
         stamp = _utc(now)
         report = self._report()
-        # At most 5 evidence attempts, and never spend more than two on Top.
+        # Scan past ineligible Top rows; cap accepted Top topics, not raw rows.
         ordered = sorted(report.rising, key=lambda item: item.position)
-        ordered += sorted(report.top, key=lambda item: item.position)[:2]
+        ordered += sorted(report.top, key=lambda item: item.position)
         evidence = self._resolve_items(report, ordered)
         selected = select_for_review(
             report, independently_eligible_ids=frozenset(evidence),
