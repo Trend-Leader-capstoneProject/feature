@@ -1,20 +1,23 @@
 """Reconstructed CC0 facts from source preflight; no live calls."""
 
 import json
+from datetime import datetime, timezone
 from email.message import Message
 from io import BytesIO
 from unittest.mock import Mock
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
+from app.trend_collection.freshness_policy import validate_snapshot_freshness
 from app.trend_collection.interest_evidence import EvidenceRequest
-from app.trend_collection.supply_adapter import SupplyBlocked
-from app.trend_collection.wikidata_client import (
-    MAX_BYTES,
-    WikidataClient,
+from app.trend_collection.searchapi_interest import (
+    EvidenceInterestSnapshot,
+    SearchInterestAdapter,
 )
+from app.trend_collection.supply_adapter import SupplyBlocked
+from app.trend_collection.wikidata_client import MAX_BYTES, WikidataClient
 from app.trend_collection.wikidata_resolver import BINDING, WikidataResolver
 
 
@@ -190,3 +193,88 @@ def test_json_round_trip_keeps_fingerprint():
     assert resolve(payload, "작품") == resolve(
         json.loads(json.dumps(payload)), "작품",
     )
+
+
+def test_single_title_batch_response_is_contract_error():
+    payload = entity("작품", "Q123", ["Q5398426"])
+    payload["entities"].update(entity("다른 작품", "Q124", ["Q15416"])["entities"])
+    with pytest.raises(SupplyBlocked, match="WIKIDATA_RESPONSE_INVALID"):
+        resolve(payload, "작품")
+
+
+def test_deprecated_genre_does_not_authorize_and_unknown_genre_blocks():
+    payload = entity("작품", "Q123", ["Q5398426"], [], ["Q3038946"])
+    claim = payload["entities"]["Q123"]["claims"]["P136"][0]
+    claim["rank"] = "deprecated"
+    assert resolve(payload, "작품").child_name == "기타"
+    claim["rank"] = "normal"
+    claim["mainsnak"]["snaktype"] = "somevalue"
+    claim["mainsnak"].pop("datavalue")
+    assert resolve(payload, "작품") is None
+
+
+def test_wrapped_network_timeout_is_not_a_miss():
+    client, opener = client_for(b"")
+    opener.open.side_effect = URLError(TimeoutError())
+    with pytest.raises(SupplyBlocked, match="WIKIDATA_TIMEOUT"):
+        client.get_entity("작품")
+    opener.open.assert_called_once()
+
+
+NOW = datetime(2026, 11, 29, 5, tzinfo=timezone.utc)
+
+
+def staging_adapter(payload, *, direct=False):
+    client, opener = client_for(json.dumps(payload).encode("utf-8"))
+    search = Mock()
+    trends = [{
+        "query": "욕망의 덫", "start_date": "2026-11-29T03:00:00Z",
+        "categories": ["entertainment"], "is_active": True,
+    }]
+    if direct:
+        trends.append({
+            "query": "신작 웹툰", "start_date": "2026-11-29T03:00:00Z",
+            "categories": ["entertainment"], "is_active": True,
+        })
+    search.trending_now.return_value = {
+        "search_parameters": {
+            "engine": "google_trends_trending_now", "geo": "KR",
+            "time": "past_24_hours",
+        },
+        "trends": trends,
+    }
+    adapter = SearchInterestAdapter(
+        search, topics={}, hybrid=True, contextual=True,
+        evidence_resolver=WikidataResolver(client), clock=lambda: NOW,
+    )
+    return adapter, search, opener
+
+
+def test_client_and_resolver_independent_roles_one_http_each():
+    payload = entity("욕망의 덫", "Q140423087", ["Q5398426"])
+    collector, cs, co = staging_adapter(payload)
+    writer, ws, wo = staging_adapter(payload)
+    preview = json.loads(json.dumps(collector.collect_preview(opportunity=1)))
+    snapshot = writer.verify(preview, NOW)
+    assert type(snapshot) is EvidenceInterestSnapshot
+    assert (snapshot.parent_code, snapshot.child_name) == ("ENTERTAINMENT", "기타")
+    for search, opener in ((cs, co), (ws, wo)):
+        search.trending_now.assert_called_once()
+        opener.open.assert_called_once()
+        search.official_search.assert_not_called()
+        search.related_news.assert_not_called()
+    with pytest.raises(SupplyBlocked, match="SNAPSHOT_TYPE_NOT_SUPPORTED"):
+        validate_snapshot_freshness(None, snapshot, NOW)
+
+
+def test_client_clean_miss_and_maxlag_have_different_fallback_behavior():
+    missing = {"success": 1, "entities": {"-1": {"missing": ""}}}
+    collector, _, opener = staging_adapter(missing, direct=True)
+    assert collector.collect_preview(opportunity=3)["query"] == "신작 웹툰"
+    opener.open.assert_called_once()
+    collector, _, opener = staging_adapter(
+        {"error": {"code": "maxlag"}}, direct=True,
+    )
+    with pytest.raises(SupplyBlocked, match="WIKIDATA_MAXLAG"):
+        collector.collect_preview(opportunity=3)
+    opener.open.assert_called_once()

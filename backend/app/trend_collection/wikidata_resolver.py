@@ -121,8 +121,14 @@ class WikidataResolver:
         self._client = client
 
     def resolve(self, request: EvidenceRequest) -> EvidenceMatch | None:
-        if type(request) is not EvidenceRequest or not request.category_pairs or (
-            not set(request.category_pairs) <= set(BINDING.category_pairs)
+        if (
+            type(request) is not EvidenceRequest
+            or type(request.category_pairs) is not tuple
+            or not request.category_pairs
+            or any(
+                type(pair) is not tuple or pair not in BINDING.category_pairs
+                for pair in request.category_pairs
+            )
         ):
             raise SupplyBlocked("WIKIDATA_REQUEST_INVALID")
         if not valid_title(request.query):
@@ -132,7 +138,8 @@ class WikidataResolver:
         if type(entities) is not dict or not entities:
             _invalid()
         if len(entities) != 1:
-            return None
+            # A single-title request must not silently accept a batch response.
+            _invalid()
         qid, entity = next(iter(entities.items()))
         if type(entity) is not dict:
             _invalid()

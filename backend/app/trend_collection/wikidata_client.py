@@ -108,9 +108,13 @@ class WikidataClient:
                 raise SupplyBlocked(f"WIKIDATA_HTTP_{exc.code}") from None
             finally:
                 exc.close()
-        except (TimeoutError,):
+        except TimeoutError:
             raise SupplyBlocked("WIKIDATA_TIMEOUT") from None
-        except (URLError, OSError, HTTPException):
+        except URLError as exc:
+            if isinstance(exc.reason, TimeoutError):
+                raise SupplyBlocked("WIKIDATA_TIMEOUT") from None
+            raise SupplyBlocked("WIKIDATA_NETWORK_ERROR") from None
+        except (OSError, HTTPException):
             raise SupplyBlocked("WIKIDATA_NETWORK_ERROR") from None
         try:
             payload = json.loads(
