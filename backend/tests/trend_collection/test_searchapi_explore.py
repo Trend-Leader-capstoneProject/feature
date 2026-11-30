@@ -128,3 +128,20 @@ def test_selection_cap_and_rising_priority(rising_count, expected):
     assert len(selected) == expected
     assert sum(t.group == "top" for t in selected) <= 2
     assert selected[:min(rising_count, 5)] == report.rising[:5]
+
+
+@pytest.mark.parametrize("invalid", [[], {}, True, None])
+def test_malformed_rising_label_is_counted_not_raised(invalid):
+    item = row("invalid", "Demo Phone", "Smartphone", 150, rising=True)
+    item["value"] = invalid
+    report = parse_related_topics(payload(rising=[item]), root="IT_DIGITAL")
+    assert report.invalid_rows == 1
+    assert not report.rising
+
+
+def test_documented_optional_position_and_values_alias():
+    item = row("sample", "Demo Phone", "Smartphone")
+    del item["position"]
+    item["values"] = item.pop("value")
+    report = parse_related_topics(payload(top=[item]), root="IT_DIGITAL")
+    assert report.top[0].position == 1

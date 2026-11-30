@@ -1,8 +1,8 @@
 """Pure Explore discovery and review selection. No publication or I/O authority."""
 
+import re
 from dataclasses import dataclass
 from hashlib import sha256
-import re
 from unicodedata import normalize
 
 CATEGORIES = {
@@ -127,7 +127,9 @@ def _row(row: object, group: str, index: int) -> Topic:
     if not _ID.fullmatch(topic_id):
         raise ExploreError("EXPLORE_ROW_INVALID")
     score = row.get("extracted_value")
-    label = row.get("value")
+    label = row.get("value", row.get("values"))
+    if not isinstance(label, str):
+        raise ExploreError("EXPLORE_ROW_INVALID")
     position = row.get("position", index)
     if (type(position) is not int or not 1 <= position <= MAX_ROWS
             or type(score) is not int or not 0 <= score <= 10**9):
