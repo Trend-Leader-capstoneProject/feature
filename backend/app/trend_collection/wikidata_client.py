@@ -3,16 +3,25 @@
 import json
 import re
 from http.client import HTTPException
-from time import monotonic
+from time import monotonic, time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
+from app.trend_collection.rate_limit import retry_deadline
 from app.trend_collection.supply_adapter import SupplyBlocked
 
 ENDPOINT = "https://www.wikidata.org/w/api.php"
 TIMEOUT = 5
 MAX_BYTES = 2 * 1024 * 1024
+
+
+class WikidataRateLimited(SupplyBlocked):
+    """Known pre-write upstream throttling; preserve the provider reason."""
+
+    def __init__(self, reason, headers, now):
+        super().__init__(reason)
+        self.retry_not_before = retry_deadline(headers, now)
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -46,7 +55,8 @@ def valid_title(title):
 class WikidataClient:
     """Construct once per independent role attempt; no automatic retry."""
 
-    def __init__(self, contact: str, *, opener=None):
+    def __init__(self, contact: str, *, opener=None, wall_clock=None):
+        self._clock = time if wall_clock is None else wall_clock
         if (
             type(contact) is not str
             or re.fullmatch(r"[^\s@();]+@[^\s@();]+\.[^\s@();]+", contact) is None
@@ -83,6 +93,7 @@ class WikidataClient:
         deadline = monotonic() + TIMEOUT
         try:
             with self._opener.open(request, timeout=TIMEOUT) as response:
+                headers = response.headers
                 if response.status != 200:
                     raise SupplyBlocked("WIKIDATA_UNEXPECTED_STATUS")
                 if (
@@ -105,6 +116,12 @@ class WikidataClient:
                         raise SupplyBlocked("WIKIDATA_RESPONSE_TOO_LARGE")
         except HTTPError as exc:
             try:
+                if exc.code == 429 or (
+                    exc.code == 503 and (exc.headers or {}).get("Retry-After")
+                ):
+                    raise WikidataRateLimited(
+                        f"WIKIDATA_HTTP_{exc.code}", exc.headers or {}, self._clock(),
+                    ) from None
                 raise SupplyBlocked(f"WIKIDATA_HTTP_{exc.code}") from None
             finally:
                 exc.close()
@@ -128,7 +145,7 @@ class WikidataClient:
         if "error" in payload:
             error = payload["error"]
             if type(error) is dict and error.get("code") == "maxlag":
-                raise SupplyBlocked("WIKIDATA_MAXLAG")
+                raise WikidataRateLimited("WIKIDATA_MAXLAG", headers, self._clock())
             raise SupplyBlocked("WIKIDATA_API_ERROR")
         if "warnings" in payload or type(payload.get("success")) is not int or (
             payload["success"] != 1

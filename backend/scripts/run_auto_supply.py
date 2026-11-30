@@ -58,6 +58,7 @@ from app.trend_collection.supply_adapter import (
     INTEREST_HYBRID_SCOPE,
     INTEREST_RELATED_SCOPE,
     INTEREST_SOURCE_ID,
+    INTEREST_WIKIDATA_SCOPE,
     SEARCHAPI_SOURCE_ID,
     GodotAdapter,
     IgdbOperationalAdapter,
@@ -65,6 +66,8 @@ from app.trend_collection.supply_adapter import (
     bind_snapshot,
     utc,
 )
+from app.trend_collection.wikidata_client import WikidataClient, WikidataRateLimited
+from app.trend_collection.wikidata_resolver import WikidataResolver
 from scripts.ap3_writer_journal import JournalBlocked, SyntheticJournal
 from scripts.ap3_writer_observation import check_table_grants
 from scripts.ap3_writer_transaction import _category_id, insert_trend_item
@@ -100,6 +103,7 @@ class ApprovedSource:
     scope: str
     rights_ref: str
     article_rules: tuple[ArticleLinkRule, ...] = ()
+    evidence_rights_ref: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,7 +174,13 @@ def parse_profile(raw, now: datetime) -> ApprovedProfile:
             entry.get("source_id") == INTEREST_SOURCE_ID
             and entry.get("scope") == INTEREST_RELATED_SCOPE
         )
+        wikidata = (
+            entry.get("source_id") == INTEREST_SOURCE_ID
+            and entry.get("scope") == INTEREST_WIKIDATA_SCOPE
+        )
         expected_keys = {"source_id", "scope", "rights", "rights_ref"}
+        if wikidata:
+            expected_keys.add("evidence_rights_ref")
         if related:
             expected_keys.add("article_rules")
         if set(entry) != expected_keys:
@@ -180,6 +190,7 @@ def parse_profile(raw, now: datetime) -> ApprovedProfile:
                 or (not related and entry["scope"] != ADAPTERS[source].scope
                     and (source, entry["scope"]) not in (
                         (INTEREST_SOURCE_ID, INTEREST_HYBRID_SCOPE),
+                        (INTEREST_SOURCE_ID, INTEREST_WIKIDATA_SCOPE),
                         (IGDB_SOURCE_ID, IGDB_DIVERSITY_SCOPE),
                         (IGDB_SOURCE_ID, IGDB_IMAGE_SCOPE),
                         (IGDB_SOURCE_ID, IGDB_DIVERSITY_IMAGE_SCOPE),
@@ -194,6 +205,7 @@ def parse_profile(raw, now: datetime) -> ApprovedProfile:
             raise SupplyBlocked("ARTICLE_RULES_INVALID") from None
         approved.append(ApprovedSource(
             source, entry["scope"], entry["rights_ref"], rules,
+            entry.get("evidence_rights_ref"),
         ))
     values = {key: raw[key] for key in keys}
     values["sources"] = tuple(approved)
@@ -220,7 +232,9 @@ def parse_profile(raw, now: datetime) -> ApprovedProfile:
             or type(profile.journal_inode) is not int or profile.journal_inode <= 0):
         raise SupplyBlocked("JOURNAL_ANCHOR_INVALID")
     for value in (profile.approved_by, profile.g5_ref, profile.g6_ref,
-                  *(source.rights_ref for source in profile.sources)):
+                  *(source.rights_ref for source in profile.sources),
+                  *(source.evidence_rights_ref for source in profile.sources
+                    if source.scope == INTEREST_WIKIDATA_SCOPE)):
         if (not isinstance(value, str) or not 1 <= len(value.strip()) <= 500
                 or value.strip().upper() in {"PASS", "TRUE", "ALLOWED", "TODO"}):
             raise SupplyBlocked("APPROVAL_EVIDENCE_MISSING")
@@ -285,7 +299,7 @@ def _igdb_query(role: str, *, include_cover=False):
         raise SupplyBlocked("IGDB_CREDENTIALS_INVALID") from None
 
 
-def _searchapi_client(role: str = "collect"):
+def _searchapi_client(role: str = "collect", *, trending_only=False):
     """Read only the current role's root-owned, group-readable key file."""
     if role not in {"collect", "write"}:
         raise SupplyBlocked("SEARCHAPI_EXECUTION_ROLE_INVALID")
@@ -302,9 +316,27 @@ def _searchapi_client(role: str = "collect"):
     if type(credentials) is not dict or set(credentials) != {"api_key"}:
         raise SupplyBlocked("SEARCHAPI_CREDENTIALS_INVALID")
     try:
-        return SearchApiClient(credentials["api_key"])
+        return SearchApiClient(
+            credentials["api_key"], **({"trending_only": True} if trending_only else {}),
+        )
     except SearchApiClientError:
         raise SupplyBlocked("SEARCHAPI_CREDENTIALS_INVALID") from None
+
+
+def _wikidata_client(role: str):
+    if role not in {"collect", "write"}:
+        raise SupplyBlocked("WIKIDATA_EXECUTION_ROLE_INVALID")
+    try:
+        with _root_file(CONTROL / f"wikidata-{role}-contact.json", secret=True) as stream:
+            info = os.fstat(stream.fileno())
+            if info.st_gid != os.getegid() or stat.S_IMODE(info.st_mode) != 0o640:
+                raise SupplyBlocked("WIKIDATA_CONTACT_SCOPE_INVALID")
+            config = _json(_bounded(stream))
+    except (FileNotFoundError, PermissionError):
+        raise SupplyBlocked("WIKIDATA_CONTACT_UNAVAILABLE") from None
+    if type(config) is not dict or set(config) != {"contact"}:
+        raise SupplyBlocked("WIKIDATA_CONTACT_INVALID")
+    return WikidataClient(config["contact"])
 
 
 def _interest_topics():
@@ -339,6 +371,16 @@ def _operational_adapter(source: ApprovedSource, role: str):
     if source.source_id == INTEREST_SOURCE_ID:
         if role not in {"collect", "write"}:
             raise SupplyBlocked("SEARCHAPI_EXECUTION_ROLE_INVALID")
+        if source.scope == INTEREST_WIKIDATA_SCOPE:
+            if not source.evidence_rights_ref:
+                raise SupplyBlocked("WIKIDATA_RIGHTS_UNAPPROVED")
+            adapter = SearchInterestAdapter(
+                _searchapi_client(role, trending_only=True), topics=_interest_topics(),
+                hybrid=True, contextual=True,
+                evidence_resolver=WikidataResolver(_wikidata_client(role)),
+            )
+            adapter.scope = INTEREST_WIKIDATA_SCOPE
+            return adapter
         return SearchInterestAdapter(
             _searchapi_client(role), topics=_interest_topics(),
             allow_missing_news_token=source.scope == INTEREST_RELATED_SCOPE,
@@ -644,6 +686,7 @@ def run_writer(profile: ApprovedProfile, envelope: dict) -> dict:
 
 def collect_envelope(
     source: ApprovedSource, *, after_game_id=None, after_case_key=None,
+    opportunity=None,
 ) -> dict:
     """Collector-only output; no candidate is not a publication authorization."""
     if after_game_id is not None and (
@@ -654,13 +697,21 @@ def collect_envelope(
         raise SupplyBlocked("GAME_CURSOR_INVALID")
     hybrid = (
         source.source_id == INTEREST_SOURCE_ID
-        and source.scope == INTEREST_HYBRID_SCOPE
+        and source.scope in {INTEREST_HYBRID_SCOPE, INTEREST_WIKIDATA_SCOPE}
     )
+    wikidata = hybrid and source.scope == INTEREST_WIKIDATA_SCOPE
+    if (wikidata and (type(opportunity) is not int or not 1 <= opportunity <= 10**18)
+            or not wikidata and opportunity is not None):
+        raise SupplyBlocked("INVALID_INTEREST_OPPORTUNITY")
     if after_case_key is not None and not hybrid:
         raise SupplyBlocked("INTEREST_CURSOR_INVALID")
     adapter = _operational_adapter(source, "collect")
     if source.source_id == IGDB_SOURCE_ID:
         preview = adapter.collect_preview(after_game_id=after_game_id)
+    elif wikidata:
+        preview = adapter.collect_preview(
+            after_case_key=after_case_key, opportunity=opportunity,
+        )
     elif hybrid:
         preview = adapter.collect_preview(after_case_key=after_case_key)
     else:
@@ -691,10 +742,11 @@ def main() -> int:
     parser.add_argument("--source-id")
     parser.add_argument("--after-game-id", type=int)
     parser.add_argument("--after-case-key")
+    parser.add_argument("--opportunity", type=int)
     args = parser.parse_args()
     if args.role == "write" and (
         args.source_id is not None or args.after_game_id is not None
-        or args.after_case_key is not None
+        or args.after_case_key is not None or args.opportunity is not None
     ):
         parser.error("source and cursor arguments are for collect only")
     try:
@@ -706,6 +758,8 @@ def main() -> int:
                     {"after_case_key": args.after_case_key}
                     if args.after_case_key is not None else {}
                 )
+                if args.opportunity is not None:
+                    cursor["opportunity"] = args.opportunity
                 result = collect_envelope(
                     source, after_game_id=args.after_game_id, **cursor,
                 )
@@ -713,7 +767,7 @@ def main() -> int:
                 print(json.dumps(result, ensure_ascii=False))
                 return 0
             result = run_writer(profile, envelope)
-    except RateLimited as exc:
+    except (RateLimited, WikidataRateLimited) as exc:
         result = {"status": "HOLD", "reason": "RATE_LIMITED",
                   "retry_not_before": exc.retry_not_before}
     except (

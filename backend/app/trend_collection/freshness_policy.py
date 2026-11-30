@@ -15,6 +15,7 @@ from app.trend_collection.igdb_adapter import (
     SOURCE_URL,
     VISITS_ID,
 )
+from app.trend_collection.interest_evidence import EvidenceMatch
 from app.trend_collection.publication_policy import (
     ContentSnapshot,
     PopularitySnapshot,
@@ -28,8 +29,10 @@ from app.trend_collection.searchapi_interest import (
     SOURCE_URL as INTEREST_URL,
     WINDOW as INTEREST_WINDOW,
     InterestSnapshot,
+    WikidataInterestSnapshot,
     _case_key,
 )
+from app.trend_collection.searchapi_interest_classifier import CATALOG_PAIRS
 from app.trend_collection.searchapi_related_articles import validate_selected_articles
 from app.trend_collection.searchapi_supply_snapshot import (
     NEWS_WINDOW,
@@ -44,9 +47,12 @@ from app.trend_collection.supply_adapter import (
     INTEREST_RELATED_SCOPE,
     INTEREST_SCOPE,
     INTEREST_SOURCE_ID,
+    INTEREST_WIKIDATA_SCOPE,
     SupplyBlocked,
     utc,
 )
+
+from app.trend_collection.wikidata_resolver import BINDING as WIKIDATA_BINDING
 
 GODOT_SCOPE = "GODOT_FACTS_LINK_V1"
 PREVIEW_WINDOW = timedelta(minutes=10)
@@ -96,7 +102,7 @@ def validate_snapshot_freshness(profile, snapshot, now: datetime) -> None:
             raise SupplyBlocked("SOURCE_SNAPSHOT_MISMATCH")
         reference_time = snapshot.calculated_at_utc
         window = POPULARITY_WINDOW
-    elif type(snapshot) is InterestSnapshot:
+    elif type(snapshot) in (InterestSnapshot, WikidataInterestSnapshot):
         source_id, scope = INTEREST_SOURCE_ID, INTEREST_SCOPE
         if (
             not isinstance(snapshot.candidate_identity, str)
@@ -114,7 +120,27 @@ def validate_snapshot_freshness(profile, snapshot, now: datetime) -> None:
         ):
             raise SupplyBlocked("SOURCE_SNAPSHOT_MISMATCH")
         approved = profile.source(source_id)
-        if approved.scope == INTEREST_RELATED_SCOPE:
+        if type(snapshot) is WikidataInterestSnapshot:
+            scope = INTEREST_WIKIDATA_SCOPE
+            pair = (snapshot.parent_code, snapshot.child_name)
+            evidence = snapshot.classification_evidence
+            if (
+                approved.scope != scope
+                or not getattr(approved, "evidence_rights_ref", None)
+                or snapshot.related_articles or snapshot.source_title is not None
+                or pair not in CATALOG_PAIRS
+                or (evidence is not None and (
+                    type(evidence) is not EvidenceMatch
+                    or not isinstance(evidence.query, str)
+                    or _case_key(evidence.query) != _case_key(snapshot.title)
+                    or (evidence.parent_code, evidence.child_name) != pair
+                    or pair not in WIKIDATA_BINDING.category_pairs
+                    or not isinstance(evidence.evidence_ref, str)
+                    or re.fullmatch(r"[a-f0-9]{64}", evidence.evidence_ref) is None
+                ))
+            ):
+                raise SupplyBlocked("WIKIDATA_SNAPSHOT_INVALID")
+        elif approved.scope == INTEREST_RELATED_SCOPE:
             scope = INTEREST_RELATED_SCOPE
             try:
                 validate_selected_articles(

@@ -63,6 +63,7 @@ from app.trend_collection.supply_adapter import (
     INTEREST_HYBRID_SCOPE,
     INTEREST_SCOPE,
     INTEREST_SOURCE_ID,
+    INTEREST_WIKIDATA_SCOPE,
     SupplyBlocked,
     utc,
 )
@@ -122,6 +123,11 @@ class EvidenceInterestSnapshot(InterestSnapshot):
     """Staging-only type; existing freshness/Writer rejects it."""
 
     classification_evidence: EvidenceMatch | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class WikidataInterestSnapshot(EvidenceInterestSnapshot):
+    """Operational type; only the new approved scope may persist it."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -626,7 +632,11 @@ class SearchInterestAdapter:
                 official_evidence=evidence,
             )
         if self._evidence_resolver is not None:
-            return EvidenceInterestSnapshot(
+            snapshot_type = (
+                WikidataInterestSnapshot if self.scope == INTEREST_WIKIDATA_SCOPE
+                else EvidenceInterestSnapshot
+            )
+            return snapshot_type(
                 **{
                     field.name: getattr(snapshot, field.name)
                     for field in fields(snapshot)

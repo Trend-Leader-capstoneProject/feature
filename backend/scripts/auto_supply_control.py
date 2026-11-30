@@ -24,6 +24,8 @@ SEARCHAPI_SOURCE_ID = 'searchapi-kr-reviewed-news'
 INTEREST_SOURCE_ID = 'searchapi-kr-interest'
 INTEREST_RELATED_SCOPE = 'SEARCHAPI_KR_INTEREST_RELATED_V1'
 INTEREST_HYBRID_SCOPE = 'SEARCHAPI_KR_INTEREST_HYBRID_V1'
+INTEREST_WIKIDATA_SCOPE = 'SEARCHAPI_KR_INTEREST_WIKIDATA_V1'
+MAX_INTEREST_OPPORTUNITIES = 10**18
 EMPTY_CANDIDATE_SOURCES = frozenset({
     IGDB_SOURCE_ID, SEARCHAPI_SOURCE_ID, INTEREST_SOURCE_ID,
 })
@@ -41,6 +43,7 @@ DIAGNOSTIC_KEYS = frozenset({
     'ADULT_RATING', 'GRAC_UNVERIFIED', 'UNKNOWN_THEME', 'EROTIC_THEME',
     'UNKNOWN_PLATFORM', 'MULTIPLE_CATEGORIES', 'INVALID_TITLE_OR_URL',
     'INVALID_LIST', 'INVALID_OBJECT', 'INVALID_ID',
+    'RULE_CONTEXTUAL', 'EVIDENCE_ATTEMPT', 'EVIDENCE_MISS', 'SOURCE_EVIDENCE',
 })
 
 
@@ -78,6 +81,7 @@ def _preserve_rotation(updated, previous, *, source_id=None,
     """Keep cursor state coupled to the durable scheduler record."""
     for key in (
         'last_completed_source_id', 'igdb_last_game_id', 'interest_last_case_key',
+        'interest_completed_opportunities',
     ):
         if key in previous:
             updated[key] = previous[key]
@@ -122,7 +126,8 @@ def _confirm_retry_identity(source_id, preview, result):
 
 
 def next_state(result, now, previous, *, writer=False, source_id=None,
-               no_candidate=False, game_id=None, case_key=None):
+               no_candidate=False, game_id=None, case_key=None,
+               interest_opportunity=None):
     """Global >=6h cooldown; rotate only on a confirmed terminal outcome."""
     status = result.get('status')
     reason = result.get('reason')
@@ -180,8 +185,17 @@ def next_state(result, now, previous, *, writer=False, source_id=None,
             and not (writer_done and result.get('related_news_status')
                      in {'AVAILABLE', 'EMPTY'})):
         updated['related_news_rate_failures'] = previous['related_news_rate_failures']
-    return _preserve_rotation(updated, previous, source_id=source_id,
-                              completed=completed, game_id=game_id, case_key=case_key)
+    updated = _preserve_rotation(updated, previous, source_id=source_id,
+                                 completed=completed, game_id=game_id, case_key=case_key)
+    if interest_opportunity is not None:
+        if (source_id != INTEREST_SOURCE_ID or type(interest_opportunity) is not int
+                or interest_opportunity != previous.get(
+                    'interest_completed_opportunities', 0) + 1
+                or not 1 <= interest_opportunity <= MAX_INTEREST_OPPORTUNITIES):
+            raise RuntimeError('INVALID_INTEREST_OPPORTUNITY')
+        if completed:
+            updated['interest_completed_opportunities'] = interest_opportunity
+    return updated
 
 
 def choose_source(profile, state):
@@ -204,7 +218,7 @@ def load_state(path, read_record):
     } <= set(data) or set(data) - {
         'pending', 'not_before', 'rate_failures', 'last_completed_source_id',
         'igdb_last_game_id', 'related_news_rate_failures', 'interest_last_case_key',
-        'db_connect_failures',
+        'db_connect_failures', 'interest_completed_opportunities',
     } or type(data['pending']) is not bool
             or type(data['not_before']) is not int or data['not_before'] < 0
             or type(data['rate_failures']) is not int
@@ -226,6 +240,10 @@ def load_state(path, read_record):
                      or re.fullmatch(
                          r'[a-f0-9]{64}', data['interest_last_case_key'],
                      ) is None))
+            or ('interest_completed_opportunities' in data
+                and (type(data['interest_completed_opportunities']) is not int
+                     or not 0 <= data['interest_completed_opportunities']
+                     <= MAX_INTEREST_OPPORTUNITIES))
             or ('igdb_last_game_id' in data
                 and (type(data['igdb_last_game_id']) is not int
                      or not 1 <= data['igdb_last_game_id'] < 10**20))):
@@ -234,7 +252,7 @@ def load_state(path, read_record):
 
 
 def run_child(uid, role, envelope=None, *, source_id=None,
-              after_game_id=None, after_case_key=None):
+              after_game_id=None, after_case_key=None, opportunity=None):
     import pwd
 
     account = pwd.getpwuid(uid)
@@ -257,6 +275,12 @@ def run_child(uid, role, envelope=None, *, source_id=None,
         or re.fullmatch(r'[a-f0-9]{64}', after_case_key) is None
     ):
         raise RuntimeError('INTEREST_CURSOR_INVALID')
+    if opportunity is not None and (
+        role != 'collect' or source_id != INTEREST_SOURCE_ID
+        or type(opportunity) is not int or not 1 <= opportunity
+        <= MAX_INTEREST_OPPORTUNITIES
+    ):
+        raise RuntimeError('INVALID_INTEREST_OPPORTUNITY')
     expected = 'trend-collector' if role == 'collect' else 'trend-writer'
     if account.pw_name != expected:
         raise RuntimeError('EXECUTION_PRINCIPAL_MISMATCH')
@@ -268,6 +292,8 @@ def run_child(uid, role, envelope=None, *, source_id=None,
         command.extend(('--after-game-id', str(after_game_id)))
     if after_case_key is not None:
         command.extend(('--after-case-key', after_case_key))
+    if opportunity is not None:
+        command.extend(('--opportunity', str(opportunity)))
     result = subprocess.run(
         command,
         cwd=RUNTIME / 'backend',
@@ -322,13 +348,24 @@ def cycle(profile, path, state, *, child=run_child, clock=time.time):
     if now < state['not_before']:
         return {'status': 'HOLD', 'reason': 'SCHEDULER_COOLDOWN'}
     source = choose_source(profile, state)
+    wikidata = (source.source_id == INTEREST_SOURCE_ID
+                and getattr(source, 'scope', None) == INTEREST_WIKIDATA_SCOPE)
+    opportunity = None
+    if wikidata:
+        opportunity = state.get('interest_completed_opportunities', 0) + 1
+        if not 1 <= opportunity <= MAX_INTEREST_OPPORTUNITIES:
+            raise RuntimeError('INVALID_INTEREST_OPPORTUNITY')
     # Persist uncertain state BEFORE either child can make a request.
     atomic_json(path, {**state, 'pending': True})
     kwargs = {'source_id': source.source_id}
     if source.source_id == IGDB_SOURCE_ID and 'igdb_last_game_id' in state:
         kwargs['after_game_id'] = state['igdb_last_game_id']
     hybrid = (source.source_id == INTEREST_SOURCE_ID
-              and getattr(source, 'scope', None) == INTEREST_HYBRID_SCOPE)
+              and getattr(source, 'scope', None) in {
+                  INTEREST_HYBRID_SCOPE, INTEREST_WIKIDATA_SCOPE,
+              })
+    if wikidata:
+        kwargs['opportunity'] = opportunity
     if hybrid and 'interest_last_case_key' in state:
         kwargs['after_case_key'] = state['interest_last_case_key']
     code, envelope = child(profile.collector_uid, 'collect', **kwargs)
@@ -417,6 +454,7 @@ def cycle(profile, path, state, *, child=run_child, clock=time.time):
         result, int(clock()), state, writer=writer,
         no_candidate=no_candidate, game_id=game_id, case_key=case_key,
         source_id=source.source_id if rotate else None,
+        interest_opportunity=opportunity,
     )
     atomic_json(path, updated)
     if writer and _retryable_db_connect(result):
