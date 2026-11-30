@@ -44,7 +44,7 @@ def slot_data(role="write"):
         "ordinal": 1, "root": "IT_DIGITAL", "role": role,
         "issued_at": NOW.isoformat(),
         "expires_at": (NOW + timedelta(minutes=10)).isoformat(),
-        "approval_digest": _digest(asdict(profile())),
+        "approval_digest": _digest(asdict(profile())), "launcher_pid": 1234,
     }
 
 
@@ -61,6 +61,7 @@ def test_explore_scope_not_accepted_in_legacy():
 @pytest.mark.parametrize("change", [
     {"ordinal": True}, {"root": "OTHER"}, {"role": "collect"},
     {"approval_digest": "0" * 64}, {"expires_at": NOW.isoformat()},
+    {"launcher_pid": True}, {"launcher_pid": 1},
 ])
 def test_slot_binding_rejects_tampering(change):
     with pytest.raises(SupplyBlocked):
@@ -123,3 +124,24 @@ def test_role_bound_adapter_uses_fixed_provider_mode(monkeypatch):
     search.assert_called_once_with("collect", explore_root="IT_DIGITAL")
     game.assert_not_called()
     wiki.assert_not_called()
+
+
+def test_direct_role_replay_rejected(monkeypatch):
+    slot = explore.parse_slot(slot_data(), profile(), "write", NOW)
+    monkeypatch.setattr(explore.sys, "platform", "linux")
+    monkeypatch.setattr(explore.os, "getppid", lambda: 4567)
+    with pytest.raises(SupplyBlocked, match="EXPLORE_LAUNCHER_MISMATCH"):
+        explore._assert_launcher(slot)
+
+
+def test_launcher_must_be_root(monkeypatch):
+    slot = explore.parse_slot(slot_data(), profile(), "write", NOW)
+    monkeypatch.setattr(explore.sys, "platform", "linux")
+    monkeypatch.setattr(explore.os, "getppid", lambda: slot.launcher_pid)
+    path = Mock()
+    monkeypatch.setattr(explore, "Path", path)
+    path.return_value.read_text.return_value = "Uid:\t101\t101\t101\t101\n"
+    with pytest.raises(SupplyBlocked, match="EXPLORE_LAUNCHER_MISMATCH"):
+        explore._assert_launcher(slot)
+    path.return_value.read_text.return_value = "Uid:\t0\t0\t0\t0\n"
+    explore._assert_launcher(slot)

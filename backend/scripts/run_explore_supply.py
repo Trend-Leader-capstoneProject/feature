@@ -6,10 +6,12 @@ reused. This module never provisions a slot, grant, profile or scheduler state.
 
 import argparse
 import json
+import os
 import re
 import sys
 from dataclasses import asdict, dataclass
 from datetime import timedelta
+from pathlib import Path
 from uuid import uuid4
 
 from app.trend_collection.godot_release_collector import RateLimited
@@ -39,12 +41,15 @@ class Slot:
     issued_at: str
     expires_at: str
     approval_digest: str
+    launcher_pid: int
 
 
 def parse_slot(raw, profile, role, now):
     if (type(raw) is not dict or set(raw) != set(Slot.__dataclass_fields__)
             or type(raw["ordinal"]) is not int
             or not 1 <= raw["ordinal"] < 10**18
+            or type(raw["launcher_pid"]) is not int
+            or not 1 < raw["launcher_pid"] < 2**31
             or type(raw["root"]) is not str or raw["root"] not in CATEGORIES
             or role not in {"collect", "write"} or raw["role"] != role
             or raw["approval_digest"] != _digest(asdict(profile))):
@@ -70,6 +75,27 @@ def _assert_current(profile, slot):
     if (base._read_explore_profile() != profile
             or _read_slot(profile, slot.role) != slot):
         raise SupplyBlocked("EXPLORE_APPROVAL_OR_SLOT_CHANGED")
+
+
+def _assert_launcher(slot):
+    """Reject direct role CLI replay outside the issuing root scheduler.
+
+    This binds the supported CLI, not a sandbox for compromised OS users
+    with their own provider credentials. The protected scheduler owns the
+    slot lifecycle; the existing shared lock and Journal remain mandatory.
+    """
+    if sys.platform != "linux" or os.getppid() != slot.launcher_pid:
+        raise SupplyBlocked("EXPLORE_LAUNCHER_MISMATCH")
+    try:
+        status = Path(f"/proc/{slot.launcher_pid}/status").read_text(
+            encoding="utf-8",
+        )
+    except OSError:
+        raise SupplyBlocked("EXPLORE_LAUNCHER_MISMATCH") from None
+    uid = re.findall(r"^Uid:\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)$",
+                     status, re.MULTILINE)
+    if uid != [("0", "0", "0", "0")] or os.getppid() != slot.launcher_pid:
+        raise SupplyBlocked("EXPLORE_LAUNCHER_MISMATCH")
 
 
 def _adapter(slot):
@@ -196,6 +222,7 @@ def main():
     try:
         with base.approved_cycle(args.role, explore=True) as profile:
             slot = _read_slot(profile, args.role)
+            _assert_launcher(slot)
             raw = (
                 base._json(base._bounded(sys.stdin.buffer))
                 if args.role == "write" else None

@@ -214,6 +214,7 @@ def _issue(profile, ordinal, root, role):
             "ordinal": ordinal, "root": root, "role": role,
             "issued_at": now.isoformat(), "expires_at": expires.isoformat(),
             "approval_digest": _digest(asdict(profile)),
+            "launcher_pid": os.getpid(),
         }, 0o644)
 
 
