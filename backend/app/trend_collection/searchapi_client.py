@@ -43,7 +43,13 @@ def _reject_constant(_):
 class SearchApiClient:
     """Caller injects a role-scoped key; this client cannot authorize publication."""
 
-    def __init__(self, api_key: str, *, opener=None, wall_clock=None):
+    def __init__(
+        self, api_key: str, *, opener=None, wall_clock=None,
+        trending_only: bool = False,
+    ):
+        if type(trending_only) is not bool:
+            raise SearchApiClientError("SEARCHAPI_REQUEST_POLICY_INVALID")
+        self._trending_only = trending_only
         if (not isinstance(api_key, str) or not 1 <= len(api_key) <= 512
                 or any(not 33 <= ord(char) <= 126 for char in api_key)):
             raise SearchApiClientError("SEARCHAPI_KEY_INVALID")
@@ -58,7 +64,9 @@ class SearchApiClient:
         self._calls = 0
 
     def _get(self, *, engine: str, **params) -> dict:
-        if self._calls >= MAX_CALLS:
+        if self._trending_only and engine != "google_trends_trending_now":
+            raise SearchApiClientError("SEARCHAPI_ENGINE_NOT_ALLOWED")
+        if self._calls >= (1 if self._trending_only else MAX_CALLS):
             raise SearchApiClientError("SEARCHAPI_REQUEST_BUDGET")
         self._calls += 1
         query = urlencode({"engine": engine, **params})
