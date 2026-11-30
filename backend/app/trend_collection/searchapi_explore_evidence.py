@@ -53,31 +53,72 @@ def _digest(value):
     ).encode()).hexdigest()
 
 
-def _external_values(claims, prop):
-    """Read only active unqualified exact external-ID statements."""
+def _external_claims(claims, prop):
+    """Return active exact external-ID values with their qualifiers."""
     rows = claims.get(prop, [])
     if type(rows) is not list or len(rows) > 100:
         raise SupplyBlocked("EXPLORE_ENTITY_CLAIMS_INVALID")
-    values = set()
+    values = []
     for row in rows:
         if type(row) is not dict or row.get("rank") not in {
             "normal", "preferred", "deprecated",
         }:
             raise SupplyBlocked("EXPLORE_ENTITY_CLAIMS_INVALID")
-        if row["rank"] == "deprecated" or row.get("qualifiers"):
+        if row["rank"] == "deprecated":
             continue
+        qualifiers = row.get("qualifiers", {})
+        if type(qualifiers) is not dict:
+            raise SupplyBlocked("EXPLORE_ENTITY_CLAIMS_INVALID")
         snak = row.get("mainsnak")
         if (type(snak) is not dict or snak.get("property") != prop
                 or snak.get("datatype") != "external-id"):
             raise SupplyBlocked("EXPLORE_ENTITY_CLAIMS_INVALID")
         if snak.get("snaktype") != "value":
-            return set()
+            return []
         data = snak.get("datavalue")
         if (type(data) is not dict or data.get("type") != "string"
                 or type(data.get("value")) is not str):
             raise SupplyBlocked("EXPLORE_ENTITY_CLAIMS_INVALID")
-        values.add(data["value"])
+        values.append((data["value"], qualifiers))
     return values
+
+
+def _external_values(claims, prop):
+    return {
+        value for value, qualifiers in _external_claims(claims, prop)
+        if not qualifiers
+    }
+
+
+def _igdb_binding(claims):
+    """P5794 slug, optionally qualified by P9043 numeric game ID."""
+    rows = _external_claims(claims, "P5794")
+    if not rows:
+        return None
+    slugs, numeric_ids = set(), set()
+    for slug, qualifiers in rows:
+        if not _SLUG.fullmatch(slug) or set(qualifiers) - {"P9043"}:
+            return None
+        slugs.add(slug)
+        if "P9043" not in qualifiers:
+            continue
+        ids = qualifiers["P9043"]
+        if type(ids) is not list or len(ids) != 1:
+            return None
+        snak = ids[0]
+        if (type(snak) is not dict or snak.get("property") != "P9043"
+                or snak.get("datatype") != "external-id"
+                or snak.get("snaktype") != "value"):
+            return None
+        data = snak.get("datavalue")
+        if (type(data) is not dict or data.get("type") != "string"
+                or type(data.get("value")) is not str
+                or not re.fullmatch(r"[1-9][0-9]{0,19}", data["value"])):
+            return None
+        numeric_ids.add(int(data["value"]))
+    if len(slugs) != 1 or len(numeric_ids) > 1:
+        return None
+    return next(iter(slugs)), next(iter(numeric_ids), None)
 
 
 def _name_matches(entity, title):
@@ -199,22 +240,26 @@ class ExploreEvidenceResolver:
         if root == "GAME":
             if types != {"Q7889"} or parents or self._igdb_query is None:
                 return None
-            slugs = _external_values(claims, "P5794")
-            if len(slugs) != 1 or self._game_lookups >= MAX_GAME_LOOKUPS:
+            game_binding = _igdb_binding(claims)
+            if game_binding is None or self._game_lookups >= MAX_GAME_LOOKUPS:
                 return None
-            slug = next(iter(slugs))
-            if not _SLUG.fullmatch(slug):
-                return None
+            slug, expected_numeric_id = game_binding
             self._game_lookups += 1
             rows = self._igdb_query("games", game_slug_query(slug))
             if (type(rows) is not list or len(rows) != 1
                     or type(rows[0]) is not dict
                     or rows[0].get("url") != f"https://www.igdb.com/games/{slug}"):
                 return None
+            if (expected_numeric_id is not None
+                    and rows[0].get("id") != expected_numeric_id):
+                return None
             game = game_evidence(topic, rows, expected_id=rows[0].get("id"))
             if game is None:
                 return None
-            proof.update({"slug": slug, "game_evidence": game.digest})
+            proof.update({
+                "slug": slug, "qualified_game_id": expected_numeric_id,
+                "game_evidence": game.digest,
+            })
             return SubjectEvidence(
                 topic.topic_id, topic.title, topic.kind, root, game.child,
                 game.entity_key, _digest(proof),

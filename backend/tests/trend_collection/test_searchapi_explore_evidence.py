@@ -156,3 +156,19 @@ def test_slug_query_scope_and_injection_block():
     explore = IgdbClient("fixture", "fixture", explore_only=True, opener=Mock())
     with pytest.raises(IgdbClientError, match="IGDB_QUERY_NOT_ALLOWED"):
         explore.query("games", "fields *;")
+
+
+def test_numeric_game_id_qualifier_is_rechecked():
+    topic = Topic("/g/example", "Fixture Quest", "Video game", "rising", 1, 20)
+    claim = external("P5794", "fixture-quest")
+    claim["qualifiers"] = {"P9043": [external("P9043", "123")["mainsnak"]]}
+    data = entity(
+        topic.title, "Q123", "P2671", topic.topic_id,
+        P31=[item_claim("P31", "Q7889")],
+        P5794=[claim],
+    )
+    adapter, _ = resolver("GAME", data, Mock(return_value=[game()]))
+    assert adapter.resolve(topic, "GAME").entity_key == "igdb:123"
+    claim["qualifiers"]["P9043"] = [external("P9043", "124")["mainsnak"]]
+    adapter, _ = resolver("GAME", data, Mock(return_value=[game()]))
+    assert adapter.resolve(topic, "GAME") is None
