@@ -455,7 +455,8 @@ def cycle(profile, path, state, *, child=run_child, clock=time.time):
                     raise RuntimeError('INTEREST_WRITER_IDENTITY_UNCONFIRMED')
                 # An evidence-selected candidate is not the direct cursor.
                 if hybrid and (
-                    not wikidata or envelope['preview']['classification_evidence'] is None
+                    not wikidata
+                    or envelope['preview']['classification_evidence'] is None
                 ):
                     case_key = key
     elif (code == 2 and type(envelope) is dict
