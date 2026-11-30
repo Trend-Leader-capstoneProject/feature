@@ -26,6 +26,9 @@ INTEREST_RELATED_SCOPE = 'SEARCHAPI_KR_INTEREST_RELATED_V1'
 INTEREST_HYBRID_SCOPE = 'SEARCHAPI_KR_INTEREST_HYBRID_V1'
 INTEREST_WIKIDATA_SCOPE = 'SEARCHAPI_KR_INTEREST_WIKIDATA_V1'
 MAX_INTEREST_OPPORTUNITIES = 10**18
+WIKIDATA_RATE_REASONS = frozenset({
+    'WIKIDATA_MAXLAG', 'WIKIDATA_HTTP_429', 'WIKIDATA_HTTP_503',
+})
 EMPTY_CANDIDATE_SOURCES = frozenset({
     IGDB_SOURCE_ID, SEARCHAPI_SOURCE_ID, INTEREST_SOURCE_ID,
 })
@@ -146,7 +149,11 @@ def next_state(result, now, previous, *, writer=False, source_id=None,
             'rate_failures': 0 if completed else previous['rate_failures'],
             'related_news_rate_failures': failures,
         }
-    elif status == 'HOLD' and reason == 'RATE_LIMITED':
+    elif status == 'HOLD' and (
+        reason == 'RATE_LIMITED' or (
+            interest_opportunity is not None and reason in WIKIDATA_RATE_REASONS
+        )
+    ):
         failures = previous['rate_failures'] + 1
         deadline = result.get('retry_not_before')
         if type(deadline) is not int or deadline < 0 or failures >= 3:
@@ -185,8 +192,10 @@ def next_state(result, now, previous, *, writer=False, source_id=None,
             and not (writer_done and result.get('related_news_status')
                      in {'AVAILABLE', 'EMPTY'})):
         updated['related_news_rate_failures'] = previous['related_news_rate_failures']
-    updated = _preserve_rotation(updated, previous, source_id=source_id,
-                                 completed=completed, game_id=game_id, case_key=case_key)
+    updated = _preserve_rotation(
+        updated, previous, source_id=source_id, completed=completed,
+        game_id=game_id, case_key=case_key,
+    )
     if interest_opportunity is not None:
         if (source_id != INTEREST_SOURCE_ID or type(interest_opportunity) is not int
                 or interest_opportunity != previous.get(
@@ -397,6 +406,11 @@ def cycle(profile, path, state, *, child=run_child, clock=time.time):
                     or set(envelope) != {'source_id', 'preview'}
                     or type(envelope['preview']) is not dict):
                 raise RuntimeError('COLLECTOR_SOURCE_MISMATCH')
+            if wikidata and (
+                envelope['preview'].get('scope') != INTEREST_WIKIDATA_SCOPE
+                or 'classification_evidence' not in envelope['preview']
+            ):
+                raise RuntimeError('COLLECTOR_SOURCE_MISMATCH')
             writer = True
             write_code, result = child(profile.writer_uid, 'write', envelope)
             if type(result) is not dict:
@@ -439,7 +453,10 @@ def cycle(profile, path, state, *, child=run_child, clock=time.time):
                         or result.get('candidate_identity')
                         != f'searchapi-interest:{key}'):
                     raise RuntimeError('INTEREST_WRITER_IDENTITY_UNCONFIRMED')
-                if hybrid:
+                # An evidence-selected candidate is not the direct cursor.
+                if hybrid and (
+                    not wikidata or envelope['preview']['classification_evidence'] is None
+                ):
                     case_key = key
     elif (code == 2 and type(envelope) is dict
           and envelope.get('status') == 'HOLD'):

@@ -46,6 +46,7 @@ from app.trend_collection.searchapi_discovery import SearchApiDiscoveryError
 from app.trend_collection.searchapi_interest import (
     InterestSnapshot,
     SearchInterestAdapter,
+    WikidataInterestAdapter,
 )
 from app.trend_collection.searchapi_related_articles import (
     ArticleLinkRule,
@@ -67,7 +68,6 @@ from app.trend_collection.supply_adapter import (
     utc,
 )
 from app.trend_collection.wikidata_client import WikidataClient, WikidataRateLimited
-from app.trend_collection.wikidata_resolver import WikidataResolver
 from scripts.ap3_writer_journal import JournalBlocked, SyntheticJournal
 from scripts.ap3_writer_observation import check_table_grants
 from scripts.ap3_writer_transaction import _category_id, insert_trend_item
@@ -317,7 +317,8 @@ def _searchapi_client(role: str = "collect", *, trending_only=False):
         raise SupplyBlocked("SEARCHAPI_CREDENTIALS_INVALID")
     try:
         return SearchApiClient(
-            credentials["api_key"], **({"trending_only": True} if trending_only else {}),
+            credentials["api_key"],
+            **({"trending_only": True} if trending_only else {}),
         )
     except SearchApiClientError:
         raise SupplyBlocked("SEARCHAPI_CREDENTIALS_INVALID") from None
@@ -327,7 +328,8 @@ def _wikidata_client(role: str):
     if role not in {"collect", "write"}:
         raise SupplyBlocked("WIKIDATA_EXECUTION_ROLE_INVALID")
     try:
-        with _root_file(CONTROL / f"wikidata-{role}-contact.json", secret=True) as stream:
+        path = CONTROL / f"wikidata-{role}-contact.json"
+        with _root_file(path, secret=True) as stream:
             info = os.fstat(stream.fileno())
             if info.st_gid != os.getegid() or stat.S_IMODE(info.st_mode) != 0o640:
                 raise SupplyBlocked("WIKIDATA_CONTACT_SCOPE_INVALID")
@@ -374,13 +376,10 @@ def _operational_adapter(source: ApprovedSource, role: str):
         if source.scope == INTEREST_WIKIDATA_SCOPE:
             if not source.evidence_rights_ref:
                 raise SupplyBlocked("WIKIDATA_RIGHTS_UNAPPROVED")
-            adapter = SearchInterestAdapter(
+            return WikidataInterestAdapter(
                 _searchapi_client(role, trending_only=True), topics=_interest_topics(),
-                hybrid=True, contextual=True,
-                evidence_resolver=WikidataResolver(_wikidata_client(role)),
+                wikidata_client=_wikidata_client(role),
             )
-            adapter.scope = INTEREST_WIKIDATA_SCOPE
-            return adapter
         return SearchInterestAdapter(
             _searchapi_client(role), topics=_interest_topics(),
             allow_missing_news_token=source.scope == INTEREST_RELATED_SCOPE,
@@ -767,7 +766,10 @@ def main() -> int:
                 print(json.dumps(result, ensure_ascii=False))
                 return 0
             result = run_writer(profile, envelope)
-    except (RateLimited, WikidataRateLimited) as exc:
+    except WikidataRateLimited as exc:
+        result = {"status": "HOLD", "reason": str(exc),
+                  "retry_not_before": exc.retry_not_before}
+    except RateLimited as exc:
         result = {"status": "HOLD", "reason": "RATE_LIMITED",
                   "retry_not_before": exc.retry_not_before}
     except (

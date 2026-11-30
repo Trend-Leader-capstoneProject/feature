@@ -67,6 +67,8 @@ from app.trend_collection.supply_adapter import (
     SupplyBlocked,
     utc,
 )
+from app.trend_collection.wikidata_client import WikidataClient
+from app.trend_collection.wikidata_resolver import WikidataResolver
 
 SOURCE_ID = INTEREST_SOURCE_ID
 SCOPE = INTEREST_SCOPE
@@ -633,7 +635,7 @@ class SearchInterestAdapter:
             )
         if self._evidence_resolver is not None:
             snapshot_type = (
-                WikidataInterestSnapshot if self.scope == INTEREST_WIKIDATA_SCOPE
+                WikidataInterestSnapshot if type(self) is WikidataInterestAdapter
                 else EvidenceInterestSnapshot
             )
             return snapshot_type(
@@ -651,3 +653,14 @@ class SearchInterestAdapter:
                 },
             )
         return snapshot
+
+
+class WikidataInterestAdapter(SearchInterestAdapter):
+    """Only the protected role binder selects this operational scope."""
+
+    def __init__(self, client, *, topics, wikidata_client: WikidataClient, clock=None):
+        super().__init__(
+            client, topics=topics, clock=clock, hybrid=True, contextual=True,
+            evidence_resolver=WikidataResolver(wikidata_client),
+        )
+        self.scope = INTEREST_WIKIDATA_SCOPE

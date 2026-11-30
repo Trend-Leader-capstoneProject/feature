@@ -17,7 +17,11 @@ from app.trend_collection.searchapi_interest import (
     SearchInterestAdapter,
 )
 from app.trend_collection.supply_adapter import SupplyBlocked
-from app.trend_collection.wikidata_client import MAX_BYTES, WikidataClient
+from app.trend_collection.wikidata_client import (
+    MAX_BYTES,
+    WikidataClient,
+    WikidataRateLimited,
+)
 from app.trend_collection.wikidata_resolver import BINDING, WikidataResolver
 
 
@@ -277,4 +281,30 @@ def test_client_clean_miss_and_maxlag_have_different_fallback_behavior():
     )
     with pytest.raises(SupplyBlocked, match="WIKIDATA_MAXLAG"):
         collector.collect_preview(opportunity=3)
+    opener.open.assert_called_once()
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_wikidata_http_retry_after_deadline(status):
+    opener = Mock()
+    opener.open.side_effect = HTTPError(
+        "https://example.org", status, "", {"Retry-After": "72000"}, None,
+    )
+    client = WikidataClient("test@example.org", opener=opener, wall_clock=lambda: 100)
+    with pytest.raises(WikidataRateLimited) as info:
+        client.get_entity("작품")
+    assert info.value.retry_not_before == 72100
+    opener.open.assert_called_once()
+
+
+def test_wikidata_maxlag_retry_after_deadline():
+    opener = Mock()
+    response = Response(b'{"error":{"code":"maxlag"}}')
+    response.headers["Retry-After"] = "72000"
+    opener.open.return_value = response
+    client = WikidataClient("test@example.org", opener=opener, wall_clock=lambda: 100)
+    with pytest.raises(WikidataRateLimited) as info:
+        client.get_entity("작품")
+    assert str(info.value) == "WIKIDATA_MAXLAG"
+    assert info.value.retry_not_before == 72100
     opener.open.assert_called_once()

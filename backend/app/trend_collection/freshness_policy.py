@@ -51,7 +51,6 @@ from app.trend_collection.supply_adapter import (
     SupplyBlocked,
     utc,
 )
-
 from app.trend_collection.wikidata_resolver import BINDING as WIKIDATA_BINDING
 
 GODOT_SCOPE = "GODOT_FACTS_LINK_V1"
