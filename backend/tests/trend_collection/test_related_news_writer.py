@@ -15,12 +15,19 @@ from app.models.trend_related_article import TrendRelatedArticle
 from app.trend_collection.freshness_policy import validate_snapshot_freshness
 from app.trend_collection.godot_release_collector import RateLimited
 from app.trend_collection.publication_policy import _digest
-from app.trend_collection.searchapi_interest import SearchInterestAdapter
+from app.trend_collection.searchapi_interest import (
+    SearchInterestAdapter,
+    WikidataInterestAdapter,
+    WikidataRelatedInterestAdapter,
+    WikidataRelatedInterestSnapshot,
+)
 from app.trend_collection.searchapi_related_articles import ArticleLinkRule
 from app.trend_collection.supply_adapter import (
     INTEREST_RELATED_SCOPE,
     INTEREST_SCOPE,
     INTEREST_SOURCE_ID,
+    INTEREST_WIKIDATA_RELATED_SCOPE,
+    INTEREST_WIKIDATA_SCOPE,
     SupplyBlocked,
     bind_snapshot,
 )
@@ -225,8 +232,14 @@ def test_optional_rate_limit_does_not_block_verified_observation(monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["commit", "duplicate", "rollback", "unknown"])
-def test_related_dml_journal_order_and_failure(monkeypatch, mode):
-    snap, profile = _snapshot(), _profile()
+@pytest.mark.parametrize("combined", [False, True])
+def test_related_dml_journal_order_and_failure(monkeypatch, mode, combined):
+    if combined:
+        profile = supply.parse_profile(_combined_raw(), NOW)
+        row, _, _ = _combined_snapshot()
+        snap = bind_snapshot(row, policy=supply.VERSION, target=profile.target)
+    else:
+        snap, profile = _snapshot(), _profile()
     engine, journal = MagicMock(), Mock()
     conn = engine.connect.return_value.__enter__.return_value
     conn.exec_driver_sql.return_value.scalar_one.return_value = 1
@@ -391,3 +404,120 @@ def test_related_dml_stores_metadata_in_existing_transaction(db_session: Session
         assert row.selection_order == 1
         assert row.published_at == (NOW - timedelta(hours=2)).replace(tzinfo=None)
         assert row.collected_at == NOW.replace(tzinfo=None)
+
+
+def _combined_raw():
+    raw = _raw()
+    raw["sources"][0].update(
+        scope=INTEREST_WIKIDATA_RELATED_SCOPE, evidence_rights_ref="fixture-cc0",
+    )
+    return raw
+
+
+def _combined_adapter(client):
+    return WikidataRelatedInterestAdapter(
+        client, topics=TOPICS, wikidata_client=Mock(), clock=lambda: NOW,
+    )
+
+
+def _combined_snapshot(rules=(RULE,)):
+    collector, writer = _client("collector-token"), _client("writer-token")
+    preview = _combined_adapter(collector).collect_preview(opportunity=1)
+    row, result = _combined_adapter(writer).verify_with_news(preview, NOW, rules=rules)
+    collector.related_news.assert_not_called()
+    return row, result, writer
+
+
+def test_combined_profile_requires_both_rights_and_metadata_only():
+    raw = _combined_raw()
+    profile = supply.parse_profile(raw, NOW)
+    assert profile.related_articles_enabled
+    assert profile.source(INTEREST_SOURCE_ID).evidence_rights_ref == "fixture-cc0"
+    raw["sources"][0]["article_rules"][0]["allow_title"] = True
+    with pytest.raises(SupplyBlocked, match="ARTICLE_TITLE_SCOPE_NOT_APPROVED"):
+        supply.parse_profile(raw, NOW)
+    for key in ("evidence_rights_ref", "article_rules"):
+        raw = _combined_raw()
+        del raw["sources"][0][key]
+        with pytest.raises(SupplyBlocked):
+            supply.parse_profile(raw, NOW)
+
+
+@pytest.mark.parametrize("rules", [(RULE,), ()])
+def test_combined_snapshot_and_independent_token(rules):
+    row, result, writer = _combined_snapshot(rules)
+    assert type(row) is WikidataRelatedInterestSnapshot
+    assert row.classification_evidence is None
+    assert bool(row.related_articles) == bool(rules)
+    assert result.status == ("AVAILABLE" if rules else "DISABLED")
+    assert writer.trending_now.call_count == 1
+    if rules:
+        writer.related_news.assert_called_once_with("writer-token")
+        assert row.related_articles[0].title is None
+    else:
+        writer.related_news.assert_not_called()
+    raw = _combined_raw()
+    raw["sources"][0]["article_rules"] = [asdict(rule) for rule in rules]
+    validate_snapshot_freshness(supply.parse_profile(raw, NOW), row, NOW)
+    raw["sources"][0]["scope"] = INTEREST_WIKIDATA_SCOPE
+    del raw["sources"][0]["article_rules"]
+    with pytest.raises(SupplyBlocked):
+        validate_snapshot_freshness(supply.parse_profile(raw, NOW), row, NOW)
+
+
+def test_combined_preview_cannot_replay_in_wikidata_only_scope():
+    preview = _combined_adapter(_client("collector-token")).collect_preview(opportunity=1)
+    writer = _client("writer-token")
+    adapter = WikidataInterestAdapter(writer, topics=TOPICS, wikidata_client=Mock())
+    with pytest.raises(SupplyBlocked, match="INTEREST_PREVIEW_INVALID"):
+        adapter.verify(preview, NOW)
+    writer.trending_now.assert_not_called()
+
+
+@pytest.mark.parametrize("role,enabled", [
+    ("collect", True), ("write", True), ("write", False),
+])
+def test_combined_binder_uses_role_specific_http_policy(monkeypatch, role, enabled):
+    raw = _combined_raw()
+    if not enabled:
+        raw["sources"][0]["article_rules"] = []
+    profile = supply.parse_profile(raw, NOW)
+    factory = Mock(return_value=Mock())
+    monkeypatch.setattr(supply, "_searchapi_client", factory)
+    monkeypatch.setattr(supply, "_wikidata_client", Mock())
+    monkeypatch.setattr(supply, "_interest_topics", lambda: TOPICS)
+    adapter = supply._operational_adapter(profile.source(INTEREST_SOURCE_ID), role)
+    assert type(adapter) is WikidataRelatedInterestAdapter
+    expected = (
+        {"trending_then_news": True} if role == "write" and enabled
+        else {"trending_only": True}
+    )
+    factory.assert_called_once_with(role, **expected)
+
+
+def test_combined_required_observation_failure_never_calls_news():
+    preview = _combined_adapter(_client("collector-token")).collect_preview(opportunity=1)
+    writer = _client("writer-token")
+    writer.trending_now.return_value["trends"][0]["is_active"] = False
+    with pytest.raises(SupplyBlocked, match="INTEREST_OBSERVATION_UNCONFIRMED"):
+        _combined_adapter(writer).verify_with_news(preview, NOW, rules=(RULE,))
+    writer.related_news.assert_not_called()
+
+
+def test_combined_optional_rate_limit_preserves_verified_observation(monkeypatch):
+    profile = supply.parse_profile(_combined_raw(), NOW)
+    preview = _combined_adapter(_client("collector-token")).collect_preview(opportunity=1)
+    writer = _client("writer-token")
+    writer.related_news.side_effect = RateLimited(200000)
+    monkeypatch.setattr(supply, "_operational_adapter",
+                        lambda *_: _combined_adapter(writer))
+    monkeypatch.setattr(supply, "now_utc", lambda: NOW)
+    monkeypatch.setattr(supply, "OperationalJournal", Mock())
+    write = Mock(return_value="COMMITTED")
+    monkeypatch.setattr(supply, "_write", write)
+    result = supply.run_writer(profile, {"source_id": INTEREST_SOURCE_ID, "preview": preview})
+    assert result["status"] == "COMMITTED"
+    assert result["related_news_status"] == "RATE_LIMITED"
+    assert result["retry_not_before"] == 200000
+    assert write.call_args.args[1].related_articles == ()
+    validate_snapshot_freshness(profile, write.call_args.args[1], NOW)

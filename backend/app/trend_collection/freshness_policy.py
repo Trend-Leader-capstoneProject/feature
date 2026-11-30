@@ -30,6 +30,7 @@ from app.trend_collection.searchapi_interest import (
     WINDOW as INTEREST_WINDOW,
     InterestSnapshot,
     WikidataInterestSnapshot,
+    WikidataRelatedInterestSnapshot,
     _case_key,
 )
 from app.trend_collection.searchapi_interest_classifier import CATALOG_PAIRS
@@ -47,6 +48,7 @@ from app.trend_collection.supply_adapter import (
     INTEREST_RELATED_SCOPE,
     INTEREST_SCOPE,
     INTEREST_SOURCE_ID,
+    INTEREST_WIKIDATA_RELATED_SCOPE,
     INTEREST_WIKIDATA_SCOPE,
     SupplyBlocked,
     utc,
@@ -101,7 +103,9 @@ def validate_snapshot_freshness(profile, snapshot, now: datetime) -> None:
             raise SupplyBlocked("SOURCE_SNAPSHOT_MISMATCH")
         reference_time = snapshot.calculated_at_utc
         window = POPULARITY_WINDOW
-    elif type(snapshot) in (InterestSnapshot, WikidataInterestSnapshot):
+    elif type(snapshot) in (
+        InterestSnapshot, WikidataInterestSnapshot, WikidataRelatedInterestSnapshot,
+    ):
         source_id, scope = INTEREST_SOURCE_ID, INTEREST_SCOPE
         if (
             not isinstance(snapshot.candidate_identity, str)
@@ -119,14 +123,16 @@ def validate_snapshot_freshness(profile, snapshot, now: datetime) -> None:
         ):
             raise SupplyBlocked("SOURCE_SNAPSHOT_MISMATCH")
         approved = profile.source(source_id)
-        if type(snapshot) is WikidataInterestSnapshot:
-            scope = INTEREST_WIKIDATA_SCOPE
+        if type(snapshot) in (WikidataInterestSnapshot, WikidataRelatedInterestSnapshot):
+            combined = type(snapshot) is WikidataRelatedInterestSnapshot
+            scope = INTEREST_WIKIDATA_RELATED_SCOPE if combined else INTEREST_WIKIDATA_SCOPE
             pair = (snapshot.parent_code, snapshot.child_name)
             evidence = snapshot.classification_evidence
             if (
                 approved.scope != scope
                 or not getattr(approved, "evidence_rights_ref", None)
-                or snapshot.related_articles or snapshot.source_title is not None
+                or (not combined and snapshot.related_articles)
+                or snapshot.source_title is not None
                 or pair not in CATALOG_PAIRS
                 or (evidence is not None and (
                     type(evidence) is not EvidenceMatch
@@ -139,6 +145,17 @@ def validate_snapshot_freshness(profile, snapshot, now: datetime) -> None:
                 ))
             ):
                 raise SupplyBlocked("WIKIDATA_SNAPSHOT_INVALID")
+            if combined:
+                try:
+                    validate_selected_articles(
+                        snapshot.related_articles, topic=snapshot.title,
+                        observed=utc(snapshot.observed_at_utc),
+                        rules=approved.article_rules,
+                    )
+                    if any(article.title is not None for article in snapshot.related_articles):
+                        raise ValueError("ARTICLE_TITLE_SCOPE_NOT_APPROVED")
+                except (TypeError, ValueError, OverflowError, AttributeError):
+                    raise SupplyBlocked("ARTICLE_SNAPSHOT_INVALID") from None
         elif approved.scope == INTEREST_RELATED_SCOPE:
             scope = INTEREST_RELATED_SCOPE
             try:

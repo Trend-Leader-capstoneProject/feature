@@ -772,3 +772,31 @@ def test_wikidata_child_passes_opportunity_and_rejects_wrong_role(monkeypatch):
     with pytest.raises(RuntimeError, match='INVALID_INTEREST_OPPORTUNITY'):
         control.run_child(101, 'write', opportunity=3)
     runner.assert_called_once()
+
+
+@pytest.mark.parametrize('status', ['COMMITTED', 'SKIP_EXISTING_RELEASE'])
+@pytest.mark.parametrize('evidence', [None, {'evidence_ref': 'a' * 64}])
+@pytest.mark.skipif(os.name != 'posix', reason='Linux durable state only')
+def test_combined_scope_advances_ordinal_and_preserves_news_deadline(
+    tmp_path, status, evidence,
+):
+    profile = _wiki_profile()
+    scope = 'SEARCHAPI_KR_INTEREST_WIKIDATA_RELATED_V1'
+    profile.sources[0].scope = scope
+    state = {**READY, ORDINAL: 2, 'interest_last_case_key': 'b' * 64}
+    preview = {'scope': scope, 'case_key': 'a' * 64,
+               'classification_evidence': evidence}
+    child = Mock(side_effect=[
+        (0, {'source_id': INTEREST_ID, 'preview': preview}),
+        (0, {'status': status, 'candidate_identity': 'searchapi-interest:' + 'a' * 64,
+             'related_news_status': 'RATE_LIMITED', 'retry_not_before': NOW + 3 * INTERVAL}),
+    ])
+    path = tmp_path / 'state.json'
+    result = cycle(profile, path, state, child=child, clock=lambda: NOW)
+    assert result['related_news_status'] == 'RATE_LIMITED'
+    assert child.call_args_list[0].kwargs['opportunity'] == 3
+    after = json.loads(path.read_text())
+    assert after[ORDINAL] == 3
+    assert after['interest_last_case_key'] == ('a' if evidence is None else 'b') * 64
+    assert after['not_before'] == NOW + 3 * INTERVAL
+    assert after['pending'] is False

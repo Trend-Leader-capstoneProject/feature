@@ -25,6 +25,9 @@ INTEREST_SOURCE_ID = 'searchapi-kr-interest'
 INTEREST_RELATED_SCOPE = 'SEARCHAPI_KR_INTEREST_RELATED_V1'
 INTEREST_HYBRID_SCOPE = 'SEARCHAPI_KR_INTEREST_HYBRID_V1'
 INTEREST_WIKIDATA_SCOPE = 'SEARCHAPI_KR_INTEREST_WIKIDATA_V1'
+INTEREST_WIKIDATA_RELATED_SCOPE = 'SEARCHAPI_KR_INTEREST_WIKIDATA_RELATED_V1'
+WIKIDATA_SCOPES = frozenset({INTEREST_WIKIDATA_SCOPE, INTEREST_WIKIDATA_RELATED_SCOPE})
+RELATED_SCOPES = frozenset({INTEREST_RELATED_SCOPE, INTEREST_WIKIDATA_RELATED_SCOPE})
 MAX_INTEREST_OPPORTUNITIES = 10**18
 WIKIDATA_RATE_REASONS = frozenset({
     'WIKIDATA_MAXLAG', 'WIKIDATA_HTTP_429', 'WIKIDATA_HTTP_503',
@@ -358,7 +361,7 @@ def cycle(profile, path, state, *, child=run_child, clock=time.time):
         return {'status': 'HOLD', 'reason': 'SCHEDULER_COOLDOWN'}
     source = choose_source(profile, state)
     wikidata = (source.source_id == INTEREST_SOURCE_ID
-                and getattr(source, 'scope', None) == INTEREST_WIKIDATA_SCOPE)
+                and getattr(source, 'scope', None) in WIKIDATA_SCOPES)
     opportunity = None
     if wikidata:
         opportunity = state.get('interest_completed_opportunities', 0) + 1
@@ -371,7 +374,7 @@ def cycle(profile, path, state, *, child=run_child, clock=time.time):
         kwargs['after_game_id'] = state['igdb_last_game_id']
     hybrid = (source.source_id == INTEREST_SOURCE_ID
               and getattr(source, 'scope', None) in {
-                  INTEREST_HYBRID_SCOPE, INTEREST_WIKIDATA_SCOPE,
+                  INTEREST_HYBRID_SCOPE, *WIKIDATA_SCOPES,
               })
     if wikidata:
         kwargs['opportunity'] = opportunity
@@ -407,7 +410,7 @@ def cycle(profile, path, state, *, child=run_child, clock=time.time):
                     or type(envelope['preview']) is not dict):
                 raise RuntimeError('COLLECTOR_SOURCE_MISMATCH')
             if wikidata and (
-                envelope['preview'].get('scope') != INTEREST_WIKIDATA_SCOPE
+                envelope['preview'].get('scope') != source.scope
                 or 'classification_evidence' not in envelope['preview']
             ):
                 raise RuntimeError('COLLECTOR_SOURCE_MISMATCH')
@@ -423,13 +426,13 @@ def cycle(profile, path, state, *, child=run_child, clock=time.time):
             if write_code == 2 and _retryable_db_connect(result):
                 _confirm_retry_identity(source.source_id, envelope['preview'], result)
             if (success and source.source_id == INTEREST_SOURCE_ID
-                    and getattr(source, 'scope', None) == INTEREST_RELATED_SCOPE
+                    and getattr(source, 'scope', None) in RELATED_SCOPES
                     and 'related_news_status' not in result):
                 raise RuntimeError('RELATED_NEWS_OUTCOME_MISMATCH')
             if 'related_news_status' in result:
                 if (
                     source.source_id != INTEREST_SOURCE_ID
-                    or getattr(source, 'scope', None) != INTEREST_RELATED_SCOPE
+                    or getattr(source, 'scope', None) not in RELATED_SCOPES
                     or result['related_news_status'] not in {
                         'DISABLED', 'AVAILABLE', 'EMPTY', 'UNAVAILABLE', 'RATE_LIMITED',
                     }

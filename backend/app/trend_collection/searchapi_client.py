@@ -45,11 +45,14 @@ class SearchApiClient:
 
     def __init__(
         self, api_key: str, *, opener=None, wall_clock=None,
-        trending_only: bool = False,
+        trending_only: bool = False, trending_then_news: bool = False,
     ):
-        if type(trending_only) is not bool:
+        if (type(trending_only) is not bool or type(trending_then_news) is not bool
+                or trending_only and trending_then_news):
             raise SearchApiClientError("SEARCHAPI_REQUEST_POLICY_INVALID")
         self._trending_only = trending_only
+        self._trending_then_news = trending_then_news
+        self._trending_succeeded = False
         if (not isinstance(api_key, str) or not 1 <= len(api_key) <= 512
                 or any(not 33 <= ord(char) <= 126 for char in api_key)):
             raise SearchApiClientError("SEARCHAPI_KEY_INVALID")
@@ -66,7 +69,16 @@ class SearchApiClient:
     def _get(self, *, engine: str, **params) -> dict:
         if self._trending_only and engine != "google_trends_trending_now":
             raise SearchApiClientError("SEARCHAPI_ENGINE_NOT_ALLOWED")
-        if self._calls >= (1 if self._trending_only else MAX_CALLS):
+        if self._trending_then_news:
+            if self._calls >= 2:
+                raise SearchApiClientError("SEARCHAPI_REQUEST_BUDGET")
+            expected = (
+                "google_trends_trending_now" if self._calls == 0
+                else "google_trends_trending_now_news"
+            )
+            if engine != expected or (self._calls == 1 and not self._trending_succeeded):
+                raise SearchApiClientError("SEARCHAPI_ENGINE_NOT_ALLOWED")
+        elif self._calls >= (1 if self._trending_only else MAX_CALLS):
             raise SearchApiClientError("SEARCHAPI_REQUEST_BUDGET")
         self._calls += 1
         query = urlencode({"engine": engine, **params})
@@ -106,6 +118,8 @@ class SearchApiClient:
         metadata = payload.get("search_metadata")
         if not isinstance(metadata, dict) or metadata.get("status") != "Success":
             raise SearchApiClientError("SEARCHAPI_UNCONFIRMED_RESPONSE")
+        if self._trending_then_news and engine == "google_trends_trending_now":
+            self._trending_succeeded = True
         return payload
 
     def trending_now(self) -> dict:

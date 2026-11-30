@@ -63,6 +63,7 @@ from app.trend_collection.supply_adapter import (
     INTEREST_HYBRID_SCOPE,
     INTEREST_SCOPE,
     INTEREST_SOURCE_ID,
+    INTEREST_WIKIDATA_RELATED_SCOPE,
     INTEREST_WIKIDATA_SCOPE,
     SupplyBlocked,
     utc,
@@ -130,6 +131,11 @@ class EvidenceInterestSnapshot(InterestSnapshot):
 @dataclass(frozen=True, slots=True)
 class WikidataInterestSnapshot(EvidenceInterestSnapshot):
     """Operational type; only the new approved scope may persist it."""
+
+
+@dataclass(frozen=True, slots=True)
+class WikidataRelatedInterestSnapshot(WikidataInterestSnapshot):
+    """Separate authority for classification evidence and optional News."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -634,10 +640,10 @@ class SearchInterestAdapter:
                 official_evidence=evidence,
             )
         if self._evidence_resolver is not None:
-            snapshot_type = (
-                WikidataInterestSnapshot if type(self) is WikidataInterestAdapter
-                else EvidenceInterestSnapshot
-            )
+            snapshot_type = {
+                WikidataInterestAdapter: WikidataInterestSnapshot,
+                WikidataRelatedInterestAdapter: WikidataRelatedInterestSnapshot,
+            }.get(type(self), EvidenceInterestSnapshot)
             return snapshot_type(
                 **{
                     field.name: getattr(snapshot, field.name)
@@ -664,3 +670,24 @@ class WikidataInterestAdapter(SearchInterestAdapter):
             evidence_resolver=WikidataResolver(wikidata_client),
         )
         self.scope = INTEREST_WIKIDATA_SCOPE
+
+
+class WikidataRelatedInterestAdapter(WikidataInterestAdapter):
+    """Combined scope; Writer-only optional articles after required verification."""
+
+    def __init__(self, client, *, topics, wikidata_client: WikidataClient, clock=None):
+        super().__init__(
+            client, topics=topics, wikidata_client=wikidata_client, clock=clock,
+        )
+        self.scope = INTEREST_WIKIDATA_RELATED_SCOPE
+
+    def verify_with_news(
+        self, preview: dict, now: datetime, *, rules: tuple[ArticleLinkRule, ...],
+    ) -> tuple[InterestSnapshot, RelatedNewsResult]:
+        if any(rule.allow_title for rule in rules):
+            raise SupplyBlocked("ARTICLE_TITLE_SCOPE_NOT_APPROVED")
+        now = _clock(now)
+        lead, evidence = self._verified_lead(preview, now)
+        snapshot = self._snapshot(lead, now, evidence)
+        news = fetch_related_articles(self._client, lead=lead, now=now, rules=rules)
+        return replace(snapshot, related_articles=news.articles), news

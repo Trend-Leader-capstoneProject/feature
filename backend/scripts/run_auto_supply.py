@@ -47,6 +47,8 @@ from app.trend_collection.searchapi_interest import (
     InterestSnapshot,
     SearchInterestAdapter,
     WikidataInterestAdapter,
+    WikidataRelatedInterestAdapter,
+    WikidataRelatedInterestSnapshot,
 )
 from app.trend_collection.searchapi_related_articles import (
     ArticleLinkRule,
@@ -59,6 +61,7 @@ from app.trend_collection.supply_adapter import (
     INTEREST_HYBRID_SCOPE,
     INTEREST_RELATED_SCOPE,
     INTEREST_SOURCE_ID,
+    INTEREST_WIKIDATA_RELATED_SCOPE,
     INTEREST_WIKIDATA_SCOPE,
     SEARCHAPI_SOURCE_ID,
     GodotAdapter,
@@ -128,7 +131,7 @@ class ApprovedProfile:
     def related_articles_enabled(self):
         return any(
             source.source_id == INTEREST_SOURCE_ID
-            and source.scope == INTEREST_RELATED_SCOPE
+            and source.scope in {INTEREST_RELATED_SCOPE, INTEREST_WIKIDATA_RELATED_SCOPE}
             for source in self.sources
         )
 
@@ -172,11 +175,15 @@ def parse_profile(raw, now: datetime) -> ApprovedProfile:
             raise SupplyBlocked("SOURCE_SCOPE_NOT_APPROVED")
         related = (
             entry.get("source_id") == INTEREST_SOURCE_ID
-            and entry.get("scope") == INTEREST_RELATED_SCOPE
+            and entry.get("scope") in {
+                INTEREST_RELATED_SCOPE, INTEREST_WIKIDATA_RELATED_SCOPE,
+            }
         )
         wikidata = (
             entry.get("source_id") == INTEREST_SOURCE_ID
-            and entry.get("scope") == INTEREST_WIKIDATA_SCOPE
+            and entry.get("scope") in {
+                INTEREST_WIKIDATA_SCOPE, INTEREST_WIKIDATA_RELATED_SCOPE,
+            }
         )
         expected_keys = {"source_id", "scope", "rights", "rights_ref"}
         if wikidata:
@@ -203,6 +210,8 @@ def parse_profile(raw, now: datetime) -> ApprovedProfile:
             rules = parse_article_rules(entry["article_rules"]) if related else ()
         except ValueError:
             raise SupplyBlocked("ARTICLE_RULES_INVALID") from None
+        if wikidata and related and any(rule.allow_title for rule in rules):
+            raise SupplyBlocked("ARTICLE_TITLE_SCOPE_NOT_APPROVED")
         approved.append(ApprovedSource(
             source, entry["scope"], entry["rights_ref"], rules,
             entry.get("evidence_rights_ref"),
@@ -234,7 +243,9 @@ def parse_profile(raw, now: datetime) -> ApprovedProfile:
     for value in (profile.approved_by, profile.g5_ref, profile.g6_ref,
                   *(source.rights_ref for source in profile.sources),
                   *(source.evidence_rights_ref for source in profile.sources
-                    if source.scope == INTEREST_WIKIDATA_SCOPE)):
+                    if source.scope in {
+                        INTEREST_WIKIDATA_SCOPE, INTEREST_WIKIDATA_RELATED_SCOPE,
+                    })):
         if (not isinstance(value, str) or not 1 <= len(value.strip()) <= 500
                 or value.strip().upper() in {"PASS", "TRUE", "ALLOWED", "TODO"}):
             raise SupplyBlocked("APPROVAL_EVIDENCE_MISSING")
@@ -299,9 +310,11 @@ def _igdb_query(role: str, *, include_cover=False):
         raise SupplyBlocked("IGDB_CREDENTIALS_INVALID") from None
 
 
-def _searchapi_client(role: str = "collect", *, trending_only=False):
+def _searchapi_client(
+    role: str = "collect", *, trending_only=False, trending_then_news=False,
+):
     """Read only the current role's root-owned, group-readable key file."""
-    if role not in {"collect", "write"}:
+    if role not in {"collect", "write"} or (trending_then_news and role != "write"):
         raise SupplyBlocked("SEARCHAPI_EXECUTION_ROLE_INVALID")
     path = CONTROL / f"searchapi-{role}-credentials.json"
     try:
@@ -319,6 +332,7 @@ def _searchapi_client(role: str = "collect", *, trending_only=False):
         return SearchApiClient(
             credentials["api_key"],
             **({"trending_only": True} if trending_only else {}),
+            **({"trending_then_news": True} if trending_then_news else {}),
         )
     except SearchApiClientError:
         raise SupplyBlocked("SEARCHAPI_CREDENTIALS_INVALID") from None
@@ -373,12 +387,20 @@ def _operational_adapter(source: ApprovedSource, role: str):
     if source.source_id == INTEREST_SOURCE_ID:
         if role not in {"collect", "write"}:
             raise SupplyBlocked("SEARCHAPI_EXECUTION_ROLE_INVALID")
-        if source.scope == INTEREST_WIKIDATA_SCOPE:
+        if source.scope in {INTEREST_WIKIDATA_SCOPE, INTEREST_WIKIDATA_RELATED_SCOPE}:
             if not source.evidence_rights_ref:
                 raise SupplyBlocked("WIKIDATA_RIGHTS_UNAPPROVED")
-            return WikidataInterestAdapter(
-                _searchapi_client(role, trending_only=True), topics=_interest_topics(),
-                wikidata_client=_wikidata_client(role),
+            combined = source.scope == INTEREST_WIKIDATA_RELATED_SCOPE
+            news = combined and role == "write" and bool(source.article_rules)
+            adapter_type = (
+                WikidataRelatedInterestAdapter if combined else WikidataInterestAdapter
+            )
+            client = (
+                _searchapi_client(role, trending_then_news=True) if news
+                else _searchapi_client(role, trending_only=True)
+            )
+            return adapter_type(
+                client, topics=_interest_topics(), wikidata_client=_wikidata_client(role),
             )
         return SearchInterestAdapter(
             _searchapi_client(role), topics=_interest_topics(),
@@ -628,7 +650,8 @@ def _write(
                     status="ACTIVE", platform=snapshot.platform,
                     thumbnail_url=snapshot.thumbnail_url,
                 )
-                if type(snapshot) is InterestSnapshot and snapshot.related_articles:
+                if (type(snapshot) in (InterestSnapshot, WikidataRelatedInterestSnapshot)
+                        and snapshot.related_articles):
                     stage = "RELATED_INSERT"
                     _insert_related_articles(conn, trend_id, snapshot)
                 stage = "PRECOMMIT_CHECK"
@@ -662,7 +685,7 @@ def run_writer(profile: ApprovedProfile, envelope: dict) -> dict:
     adapter = _operational_adapter(source, "write")
     news = None
     if (source.source_id == INTEREST_SOURCE_ID
-            and source.scope == INTEREST_RELATED_SCOPE):
+            and source.scope in {INTEREST_RELATED_SCOPE, INTEREST_WIKIDATA_RELATED_SCOPE}):
         snapshot, news = adapter.verify_with_news(
             envelope["preview"], now_utc(), rules=source.article_rules,
         )
@@ -696,9 +719,13 @@ def collect_envelope(
         raise SupplyBlocked("GAME_CURSOR_INVALID")
     hybrid = (
         source.source_id == INTEREST_SOURCE_ID
-        and source.scope in {INTEREST_HYBRID_SCOPE, INTEREST_WIKIDATA_SCOPE}
+        and source.scope in {
+            INTEREST_HYBRID_SCOPE, INTEREST_WIKIDATA_SCOPE, INTEREST_WIKIDATA_RELATED_SCOPE,
+        }
     )
-    wikidata = hybrid and source.scope == INTEREST_WIKIDATA_SCOPE
+    wikidata = hybrid and source.scope in {
+        INTEREST_WIKIDATA_SCOPE, INTEREST_WIKIDATA_RELATED_SCOPE,
+    }
     if (wikidata and (type(opportunity) is not int or not 1 <= opportunity <= 10**18)
             or not wikidata and opportunity is not None):
         raise SupplyBlocked("INVALID_INTEREST_OPPORTUNITY")
