@@ -1,0 +1,247 @@
+"""Pure Explore discovery and review selection. No publication or I/O authority."""
+
+from dataclasses import dataclass
+from hashlib import sha256
+import re
+from unicodedata import normalize
+
+CATEGORIES = {
+    "IT_DIGITAL": 5, "GAME": 41, "ENTERTAINMENT": 3,
+    "FOOD": 71, "FASHION": 68, "BEAUTY": 44,
+}
+GROUPS = (("IT_DIGITAL", "GAME", "ENTERTAINMENT"),
+          ("FOOD", "FASHION", "BEAUTY"))
+MAX_ROWS = 100
+MAX_SELECTED = 5
+MAX_TOP = 2
+_ID = re.compile(r"/(?:m|g)/[A-Za-z0-9_]{1,96}\Z")
+# Type mappings are classification proposals, never publication eligibility.
+_TYPES = {
+    "smartphone": ("IT_DIGITAL", "모바일·스마트폰"),
+    "computer": ("IT_DIGITAL", "PC·하드웨어"),
+    "computer peripheral": ("IT_DIGITAL", "PC·하드웨어"),
+    "programming language": ("IT_DIGITAL", "소프트웨어·앱"),
+    "software": ("IT_DIGITAL", "소프트웨어·앱"),
+    "video game": ("GAME", "기타"),
+    "online game": ("GAME", "기타"),
+    "mobile game": ("GAME", "모바일 게임"),
+    "video game series": ("GAME", "기타"),
+    "south korean tv series": ("ENTERTAINMENT", "드라마"),
+    "television series": ("ENTERTAINMENT", "기타"),
+    "tv show": ("ENTERTAINMENT", "기타"),
+    "film": ("ENTERTAINMENT", "영화"),
+    "garment": ("FASHION", "의류"),
+    "clothing": ("FASHION", "의류"),
+    "shoe": ("FASHION", "신발"),
+    "beverage": ("FOOD", "식품·음료"),
+    "dairy product": ("FOOD", "식품·음료"),
+    "confectionery": ("FOOD", "카페·디저트"),
+    "noodles": ("FOOD", "기타"),
+    "dish": ("FOOD", "기타"),
+    "food": ("FOOD", "기타"),
+    "pancake": ("FOOD", "기타"),
+}
+# Exact label+type pairs disambiguate common generic upstream types.
+_EXACT = {
+    ("artificial intelligence", "professional field"): ("IT_DIGITAL", "인공지능"),
+    ("computer memory", "topic"): ("IT_DIGITAL", "PC·하드웨어"),
+    ("hard disk drive", "computer peripheral"): ("IT_DIGITAL", "PC·하드웨어"),
+    ("winter coat", "topic"): ("FASHION", "의류"),
+    ("perfume", "topic"): ("BEAUTY", "향수"),
+    ("cosmetics", "product line"): ("BEAUTY", "기타"),
+    ("kimchi-buchimgae", "pancake"): ("FOOD", "한식"),
+    ("sundubu-jjigae", "dish"): ("FOOD", "한식"),
+}
+_GENERIC = frozenset({
+    "food", "game", "software", "download", "film", "video", "meaning",
+    "price", "address", "recipe", "restaurant", "man", "woman", "person",
+    "computer file", "fan",
+})
+
+
+class ExploreError(ValueError):
+    """Bounded, credential-free failure code."""
+
+
+@dataclass(frozen=True, slots=True)
+class Topic:
+    topic_id: str
+    title: str
+    kind: str
+    group: str
+    position: int
+    score: int
+
+    @property
+    def identity(self) -> str:
+        # Proposal identity; operational source_key binding is a later phase.
+        return "searchapi-explore-topic:" + sha256(
+            self.topic_id.encode("ascii"),
+        ).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class ExploreReport:
+    root: str
+    top: tuple[Topic, ...]
+    rising: tuple[Topic, ...]
+    invalid_rows: int
+    duplicate_rows: int
+    conflicting_ids: frozenset[str]
+
+
+@dataclass(frozen=True, slots=True)
+class ClassificationProposal:
+    category: tuple[str, str] | None
+    reason: str
+    # All proposals require independent eligibility validation. GAME also
+    # requires exact game identity and the existing age-rating policy.
+
+
+def parameters(root: str) -> dict[str, str]:
+    if root not in CATEGORIES:
+        raise ExploreError("EXPLORE_ROOT_INVALID")
+    return {
+        "engine": "google_trends", "data_type": "RELATED_TOPICS",
+        "geo": "KR", "cat": str(CATEGORIES[root]), "time": "now 7-d",
+    }
+
+
+def _key(value: str) -> str:
+    return " ".join(normalize("NFKC", value).casefold().split())
+
+
+def _string(value: object, limit: int) -> str:
+    if (not isinstance(value, str) or not value.isprintable()
+            or not 1 <= len(value.strip()) <= limit):
+        raise ExploreError("EXPLORE_ROW_INVALID")
+    return normalize("NFC", value.strip())
+
+
+def _row(row: object, group: str, index: int) -> Topic:
+    if type(row) is not dict:
+        raise ExploreError("EXPLORE_ROW_INVALID")
+    topic_id = _string(row.get("id"), 100)
+    title = _string(row.get("title"), 160)
+    kind = _string(row.get("type"), 100)
+    if not _ID.fullmatch(topic_id):
+        raise ExploreError("EXPLORE_ROW_INVALID")
+    score = row.get("extracted_value")
+    label = row.get("value")
+    position = row.get("position", index)
+    if (type(position) is not int or not 1 <= position <= MAX_ROWS
+            or type(score) is not int or not 0 <= score <= 10**9):
+        raise ExploreError("EXPLORE_ROW_INVALID")
+    if group == "top":
+        valid = score <= 100 and label == str(score)
+    else:
+        valid = (score > 5000 and label == "Breakout") or (
+            score > 0 and label in {f"+{score:,}%", f"+{score}%"}
+        )
+    if not valid:
+        raise ExploreError("EXPLORE_ROW_INVALID")
+    return Topic(topic_id, title, kind, group, position, score)
+
+
+def parse_related_topics(payload: object, *, root: str) -> ExploreReport:
+    """Strict request binding, bounded records, no raw data retention."""
+    expected = parameters(root)
+    if type(payload) is not dict or payload.get("error"):
+        raise ExploreError("EXPLORE_RESPONSE_INVALID")
+    meta = payload.get("search_metadata")
+    echo = payload.get("search_parameters")
+    if type(meta) is not dict or meta.get("status") != "Success":
+        raise ExploreError("EXPLORE_RESPONSE_UNCONFIRMED")
+    if type(echo) is not dict or any(
+        str(echo.get(k)) != v for k, v in expected.items()
+    ):
+        raise ExploreError("EXPLORE_PARAMETERS_MISMATCH")
+    # No silent acceptance of a different search term or search property.
+    if echo.get("q") not in (None, "") or echo.get("gprop") not in (None, ""):
+        raise ExploreError("EXPLORE_PARAMETERS_MISMATCH")
+    related = payload.get("related_topics")
+    if type(related) is not dict:
+        raise ExploreError("EXPLORE_TOPICS_MISSING")
+    groups: dict[str, list[Topic]] = {"top": [], "rising": []}
+    invalid = duplicates = 0
+    signatures: dict[str, tuple[str, str]] = {}
+    conflicts: set[str] = set()
+    for group in groups:
+        rows = related.get(group)
+        if type(rows) is not list or len(rows) > MAX_ROWS:
+            raise ExploreError("EXPLORE_GROUP_INVALID")
+        seen: dict[str, Topic] = {}
+        for index, raw in enumerate(rows, 1):
+            try:
+                item = _row(raw, group, index)
+            except ExploreError:
+                invalid += 1
+                continue
+            signature = (_key(item.title), _key(item.kind))
+            if signatures.setdefault(item.topic_id, signature) != signature:
+                conflicts.add(item.topic_id)
+            if item.topic_id in seen:
+                duplicates += 1
+                if seen[item.topic_id] != item:
+                    conflicts.add(item.topic_id)
+                continue
+            seen[item.topic_id] = item
+            groups[group].append(item)
+    # Different identifiers with the same title require identity evidence;
+    # do not pick one based on rank or silently merge.
+    titles: dict[str, set[str]] = {}
+    for item in groups["top"] + groups["rising"]:
+        titles.setdefault(_key(item.title), set()).add(item.topic_id)
+    for ids in titles.values():
+        if len(ids) > 1:
+            conflicts.update(ids)
+    return ExploreReport(
+        root, tuple(groups["top"]), tuple(groups["rising"]),
+        invalid, duplicates, frozenset(conflicts),
+    )
+
+
+def classify_topic(topic: Topic, *, root: str) -> ClassificationProposal:
+    """Only a category hint; no automatic approval based on provider type."""
+    parameters(root)
+    title, kind = _key(topic.title), _key(topic.kind)
+    if title in _GENERIC:
+        return ClassificationProposal(None, "GENERIC_TOPIC")
+    if re.fullmatch(r"\d{4} film", kind):
+        category = ("ENTERTAINMENT", "영화")
+    else:
+        category = _EXACT.get((title, kind), _TYPES.get(kind))
+    if category is None:
+        return ClassificationProposal(None, "NEEDS_EVIDENCE")
+    if category[0] != root:
+        return ClassificationProposal(None, "CATEGORY_CONFLICT")
+    reason = "NEEDS_GAME_EVIDENCE" if root == "GAME" else "TYPE_PROPOSAL"
+    return ClassificationProposal(category, reason)
+
+
+def select_for_review(
+    report: ExploreReport, *, independently_eligible_ids: frozenset[str],
+) -> tuple[Topic, ...]:
+    """Rising first, top <=2, total <=5; caller's IDs are not authorization.
+
+    The future independent Writer must revalidate evidence and identity.
+    Unknown/ambiguous classifications may be resolved in that separate layer.
+    """
+    selected: list[Topic] = []
+    seen: set[str] = set()
+    for group, limit in ((report.rising, MAX_SELECTED), (report.top, MAX_TOP)):
+        count = 0
+        for topic in sorted(group, key=lambda item: item.position):
+            if len(selected) == MAX_SELECTED or count == limit:
+                break
+            if (topic.topic_id in seen
+                    or topic.topic_id in report.conflicting_ids
+                    or topic.topic_id not in independently_eligible_ids):
+                continue
+            proposal = classify_topic(topic, root=report.root)
+            if proposal.reason in {"GENERIC_TOPIC", "CATEGORY_CONFLICT"}:
+                continue
+            selected.append(topic)
+            seen.add(topic.topic_id)
+            count += 1
+    return tuple(selected)
