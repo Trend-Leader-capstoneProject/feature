@@ -466,7 +466,9 @@ def test_combined_snapshot_and_independent_token(rules):
 
 
 def test_combined_preview_cannot_replay_in_wikidata_only_scope():
-    preview = _combined_adapter(_client("collector-token")).collect_preview(opportunity=1)
+    preview = _combined_adapter(_client("collector-token")).collect_preview(
+        opportunity=1,
+    )
     writer = _client("writer-token")
     adapter = WikidataInterestAdapter(writer, topics=TOPICS, wikidata_client=Mock())
     with pytest.raises(SupplyBlocked, match="INTEREST_PREVIEW_INVALID"):
@@ -496,7 +498,9 @@ def test_combined_binder_uses_role_specific_http_policy(monkeypatch, role, enabl
 
 
 def test_combined_required_observation_failure_never_calls_news():
-    preview = _combined_adapter(_client("collector-token")).collect_preview(opportunity=1)
+    preview = _combined_adapter(_client("collector-token")).collect_preview(
+        opportunity=1,
+    )
     writer = _client("writer-token")
     writer.trending_now.return_value["trends"][0]["is_active"] = False
     with pytest.raises(SupplyBlocked, match="INTEREST_OBSERVATION_UNCONFIRMED"):
@@ -506,7 +510,9 @@ def test_combined_required_observation_failure_never_calls_news():
 
 def test_combined_optional_rate_limit_preserves_verified_observation(monkeypatch):
     profile = supply.parse_profile(_combined_raw(), NOW)
-    preview = _combined_adapter(_client("collector-token")).collect_preview(opportunity=1)
+    preview = _combined_adapter(_client("collector-token")).collect_preview(
+        opportunity=1,
+    )
     writer = _client("writer-token")
     writer.related_news.side_effect = RateLimited(200000)
     monkeypatch.setattr(supply, "_operational_adapter",
@@ -515,7 +521,9 @@ def test_combined_optional_rate_limit_preserves_verified_observation(monkeypatch
     monkeypatch.setattr(supply, "OperationalJournal", Mock())
     write = Mock(return_value="COMMITTED")
     monkeypatch.setattr(supply, "_write", write)
-    result = supply.run_writer(profile, {"source_id": INTEREST_SOURCE_ID, "preview": preview})
+    result = supply.run_writer(profile, {
+        "source_id": INTEREST_SOURCE_ID, "preview": preview,
+    })
     assert result["status"] == "COMMITTED"
     assert result["related_news_status"] == "RATE_LIMITED"
     assert result["retry_not_before"] == 200000

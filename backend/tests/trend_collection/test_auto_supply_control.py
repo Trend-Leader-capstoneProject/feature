@@ -789,7 +789,8 @@ def test_combined_scope_advances_ordinal_and_preserves_news_deadline(
     child = Mock(side_effect=[
         (0, {'source_id': INTEREST_ID, 'preview': preview}),
         (0, {'status': status, 'candidate_identity': 'searchapi-interest:' + 'a' * 64,
-             'related_news_status': 'RATE_LIMITED', 'retry_not_before': NOW + 3 * INTERVAL}),
+             'related_news_status': 'RATE_LIMITED',
+             'retry_not_before': NOW + 3 * INTERVAL}),
     ])
     path = tmp_path / 'state.json'
     result = cycle(profile, path, state, child=child, clock=lambda: NOW)

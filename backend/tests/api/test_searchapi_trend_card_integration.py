@@ -386,7 +386,9 @@ def test_reviewed_news_rejects_tampered_preview_and_missing_scope():
         )
 
 
-@pytest.mark.parametrize("wikidata,combined", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize(
+    "wikidata,combined", [(False, False), (True, False), (True, True)],
+)
 def test_interest_card_and_expiry_use_existing_api_and_writer(
     client: TestClient, db_session: Session, wikidata: bool, combined: bool,
 ):
@@ -438,7 +440,8 @@ def test_interest_card_and_expiry_use_existing_api_and_writer(
             writer.trending_now.return_value["trends"][0]["news_token"] = "writer-token"
             writer.related_news.return_value = {
                 "search_parameters": {
-                    "engine": "google_trends_trending_now_news", "news_token": "writer-token",
+                    "engine": "google_trends_trending_now_news",
+                    "news_token": "writer-token",
                 },
                 "news": [{
                     "title": topic + " 소식", "link": "https://a.example.com/article/1",

@@ -123,9 +123,13 @@ def validate_snapshot_freshness(profile, snapshot, now: datetime) -> None:
         ):
             raise SupplyBlocked("SOURCE_SNAPSHOT_MISMATCH")
         approved = profile.source(source_id)
-        if type(snapshot) in (WikidataInterestSnapshot, WikidataRelatedInterestSnapshot):
+        if type(snapshot) in (
+            WikidataInterestSnapshot, WikidataRelatedInterestSnapshot,
+        ):
             combined = type(snapshot) is WikidataRelatedInterestSnapshot
-            scope = INTEREST_WIKIDATA_RELATED_SCOPE if combined else INTEREST_WIKIDATA_SCOPE
+            scope = (
+                INTEREST_WIKIDATA_RELATED_SCOPE if combined else INTEREST_WIKIDATA_SCOPE
+            )
             pair = (snapshot.parent_code, snapshot.child_name)
             evidence = snapshot.classification_evidence
             if (
@@ -152,7 +156,10 @@ def validate_snapshot_freshness(profile, snapshot, now: datetime) -> None:
                         observed=utc(snapshot.observed_at_utc),
                         rules=approved.article_rules,
                     )
-                    if any(article.title is not None for article in snapshot.related_articles):
+                    if any(
+                        article.title is not None
+                        for article in snapshot.related_articles
+                    ):
                         raise ValueError("ARTICLE_TITLE_SCOPE_NOT_APPROVED")
                 except (TypeError, ValueError, OverflowError, AttributeError):
                     raise SupplyBlocked("ARTICLE_SNAPSHOT_INVALID") from None

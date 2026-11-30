@@ -76,7 +76,9 @@ class SearchApiClient:
                 "google_trends_trending_now" if self._calls == 0
                 else "google_trends_trending_now_news"
             )
-            if engine != expected or (self._calls == 1 and not self._trending_succeeded):
+            if engine != expected or (
+                self._calls == 1 and not self._trending_succeeded
+            ):
                 raise SearchApiClientError("SEARCHAPI_ENGINE_NOT_ALLOWED")
         elif self._calls >= (1 if self._trending_only else MAX_CALLS):
             raise SearchApiClientError("SEARCHAPI_REQUEST_BUDGET")

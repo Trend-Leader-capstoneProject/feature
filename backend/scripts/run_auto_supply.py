@@ -131,7 +131,9 @@ class ApprovedProfile:
     def related_articles_enabled(self):
         return any(
             source.source_id == INTEREST_SOURCE_ID
-            and source.scope in {INTEREST_RELATED_SCOPE, INTEREST_WIKIDATA_RELATED_SCOPE}
+            and source.scope in {
+                INTEREST_RELATED_SCOPE, INTEREST_WIKIDATA_RELATED_SCOPE,
+            }
             for source in self.sources
         )
 
@@ -400,7 +402,8 @@ def _operational_adapter(source: ApprovedSource, role: str):
                 else _searchapi_client(role, trending_only=True)
             )
             return adapter_type(
-                client, topics=_interest_topics(), wikidata_client=_wikidata_client(role),
+                client, topics=_interest_topics(),
+                wikidata_client=_wikidata_client(role),
             )
         return SearchInterestAdapter(
             _searchapi_client(role), topics=_interest_topics(),
@@ -650,8 +653,9 @@ def _write(
                     status="ACTIVE", platform=snapshot.platform,
                     thumbnail_url=snapshot.thumbnail_url,
                 )
-                if (type(snapshot) in (InterestSnapshot, WikidataRelatedInterestSnapshot)
-                        and snapshot.related_articles):
+                if (type(snapshot) in (
+                    InterestSnapshot, WikidataRelatedInterestSnapshot,
+                ) and snapshot.related_articles):
                     stage = "RELATED_INSERT"
                     _insert_related_articles(conn, trend_id, snapshot)
                 stage = "PRECOMMIT_CHECK"
@@ -685,7 +689,9 @@ def run_writer(profile: ApprovedProfile, envelope: dict) -> dict:
     adapter = _operational_adapter(source, "write")
     news = None
     if (source.source_id == INTEREST_SOURCE_ID
-            and source.scope in {INTEREST_RELATED_SCOPE, INTEREST_WIKIDATA_RELATED_SCOPE}):
+            and source.scope in {
+                INTEREST_RELATED_SCOPE, INTEREST_WIKIDATA_RELATED_SCOPE,
+            }):
         snapshot, news = adapter.verify_with_news(
             envelope["preview"], now_utc(), rules=source.article_rules,
         )
@@ -720,7 +726,8 @@ def collect_envelope(
     hybrid = (
         source.source_id == INTEREST_SOURCE_ID
         and source.scope in {
-            INTEREST_HYBRID_SCOPE, INTEREST_WIKIDATA_SCOPE, INTEREST_WIKIDATA_RELATED_SCOPE,
+            INTEREST_HYBRID_SCOPE, INTEREST_WIKIDATA_SCOPE,
+            INTEREST_WIKIDATA_RELATED_SCOPE,
         }
     )
     wikidata = hybrid and source.scope in {
