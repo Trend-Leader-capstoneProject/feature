@@ -227,11 +227,9 @@ def _named_ids(rows, known, reason):
     return sorted(result)
 
 
-def evaluate_game(popularity, game, *, diversity=False):
-    """Eligibility on already validated popularity evidence; no permission grant."""
-    if popularity.tied:
-        raise IgdbBlocked("UNCERTAIN_RANK")
-    if type(game) is not dict or _id(game.get("id")) != popularity.game_id:
+def validate_game_metadata(game, *, expected_id, diversity=False):
+    """Shared age-rating, theme, platform and identity gate; no popularity claim."""
+    if type(game) is not dict or _id(game.get("id")) != _id(expected_id):
         raise IgdbBlocked("GAME_ID_MISMATCH")
     kind = game.get("game_type")
     if type(kind) is not dict or kind.get("type") != "Main Game":
@@ -257,13 +255,24 @@ def evaluate_game(popularity, game, *, diversity=False):
     if normalized is None:
         raise IgdbBlocked("INVALID_TITLE_OR_URL")
     evidence = {
-        "popularity": asdict(popularity), "title": title, "url": url,
+        "title": title, "url": url,
         "game_type": "Main Game", "ratings": ratings,
         "themes": themes, "platforms": platforms,
     }
+    return child, normalized.normalized_title, evidence
+
+
+def evaluate_game(popularity, game, *, diversity=False):
+    """Eligibility on already validated popularity evidence; no permission grant."""
+    if popularity.tied:
+        raise IgdbBlocked("UNCERTAIN_RANK")
+    child, normalized, evidence = validate_game_metadata(
+        game, expected_id=popularity.game_id, diversity=diversity,
+    )
+    evidence = {"popularity": asdict(popularity), **evidence}
     return Candidate(
         popularity.game_id, popularity.rank, popularity.calculated_at,
-        title, normalized.normalized_title, child, url, _digest(evidence),
+        evidence["title"], normalized, child, evidence["url"], _digest(evidence),
     )
 
 
