@@ -12,6 +12,7 @@ from app.trend_collection.searchapi_explore_adapter import (
     SubjectEvidence,
     game_evidence,
 )
+from app.trend_collection.searchapi_explore_diagnostics import ExploreDiagnostics
 from app.trend_collection.supply_adapter import SupplyBlocked
 from app.trend_collection.wikidata_resolver import _category, _facts
 
@@ -188,26 +189,32 @@ def _name_matches(entity, title):
     return any(_key(name) == _key(title) for name in names)
 
 
-def _bound_entity(topic, entity):
+def _bound_entity(topic, entity, diagnostics=None):
+    diagnostics = diagnostics or ExploreDiagnostics()
     if type(entity) is not dict or entity.get("type") != "item":
+        diagnostics.identity_rejected += 1
         return None
     qid = entity.get("id")
     if type(qid) is not str or not _QID.fullmatch(qid):
         raise SupplyBlocked("EXPLORE_ENTITY_ID_INVALID")
     claims = entity.get("claims")
     if claims == []:
+        diagnostics.identity_rejected += 1
         return None
     if type(claims) is not dict:
         raise SupplyBlocked("EXPLORE_ENTITY_CLAIMS_INVALID")
     prop = "P646" if topic.topic_id.startswith("/m/") else "P2671"
     if topic.topic_id not in _external_values(claims, prop):
+        diagnostics.identity_rejected += 1
         return None
     if not _name_matches(entity, topic.title):
+        diagnostics.identity_rejected += 1
         return None
     types, unknown_t = _facts(claims, "P31")
     parents, unknown_p = _facts(claims, "P279")
     genres, unknown_g = _facts(claims, "P136")
     if unknown_t or unknown_p or unknown_g or "Q5" in types | parents:
+        diagnostics.category_rejected += 1
         return None
     return qid, claims, types, parents, genres
 
@@ -273,12 +280,13 @@ class ExploreEvidenceResolver:
     A Wikidata factory must create a fresh ExploreWikidataClient per attempt.
     """
 
-    def __init__(self, root, *, wikidata_factory, igdb_query=None):
+    def __init__(self, root, *, wikidata_factory, igdb_query=None, diagnostics=None):
         self._root = root
         self._wikidata_factory = wikidata_factory
         self._igdb_query = igdb_query
         self._attempts = 0
         self._game_lookups = 0
+        self.diagnostics = diagnostics or ExploreDiagnostics()
 
     def resolve(self, topic, root):
         if (type(topic) is not Topic or root != self._root
@@ -291,10 +299,13 @@ class ExploreEvidenceResolver:
         if self._attempts >= MAX_EVIDENCE_ATTEMPTS:
             raise SupplyBlocked("EXPLORE_EVIDENCE_BUDGET")
         self._attempts += 1
+        self.diagnostics.stage = "WIKIDATA"
         entity = self._wikidata_factory().find_topic(topic.topic_id)
         if entity is None:
+            self.diagnostics.identity_rejected += 1
             return None
-        binding = _bound_entity(topic, entity)
+        self.diagnostics.stage = "EVIDENCE"
+        binding = _bound_entity(topic, entity, self.diagnostics)
         if binding is None:
             return None
         qid, claims, types, parents, genres = binding
@@ -305,22 +316,28 @@ class ExploreEvidenceResolver:
         }
         if root == "GAME":
             if types != {"Q7889"} or parents or self._igdb_query is None:
+                self.diagnostics.game_policy_rejected += 1
                 return None
             game_binding = _igdb_binding(claims)
             if game_binding is None or self._game_lookups >= MAX_GAME_LOOKUPS:
+                self.diagnostics.game_policy_rejected += 1
                 return None
             slug, expected_numeric_id = game_binding
             self._game_lookups += 1
+            self.diagnostics.stage = "IGDB"
             rows = self._igdb_query("games", game_slug_query(slug))
             if (type(rows) is not list or len(rows) != 1
                     or type(rows[0]) is not dict
                     or rows[0].get("url") != f"https://www.igdb.com/games/{slug}"):
+                self.diagnostics.game_policy_rejected += 1
                 return None
             if (expected_numeric_id is not None
                     and rows[0].get("id") != expected_numeric_id):
+                self.diagnostics.game_policy_rejected += 1
                 return None
             game = game_evidence(topic, rows, expected_id=rows[0].get("id"))
             if game is None:
+                self.diagnostics.game_policy_rejected += 1
                 return None
             proof.update({
                 "slug": slug, "qualified_game_id": expected_numeric_id,
@@ -331,16 +348,19 @@ class ExploreEvidenceResolver:
                 game.entity_key, _digest(proof),
             )
         if root == "ENTERTAINMENT" and (types | parents | genres) & _ADULT_WORK:
+            self.diagnostics.category_rejected += 1
             return None
         if classification.reason == "NEEDS_INDUSTRY_EVIDENCE":
             specialist = _specialist_pair(claims, types, parents, genres, proposal)
             if specialist is None:
+                self.diagnostics.category_rejected += 1
                 return None
             pair, industries = specialist
             proof["industries"] = industries
         else:
             pair = _pair(qid, types, parents, genres, proposal)
         if pair is None:
+            self.diagnostics.category_rejected += 1
             return None
         proof["category"] = pair
         return SubjectEvidence(

@@ -16,6 +16,7 @@ from app.trend_collection.searchapi_explore import (
     INITIAL_MAX_CYCLES,
     SEARCHAPI_CYCLE_RESERVATION,
 )
+from app.trend_collection.searchapi_explore_diagnostics import validate_diagnostics
 from app.trend_collection.supply_adapter import utc
 from scripts import auto_supply_control as legacy, run_auto_supply as base
 
@@ -234,6 +235,25 @@ def _issue(profile, ordinal, root, role):
         }, 0o644)
 
 
+def _emit_diagnostics(raw, ordinal, root, role, *, timeout=False):
+    # Never forward arbitrary child stderr, provider data or exception text.
+    event = {"ordinal": ordinal, "root": root, "role": role}
+    if timeout:
+        event["event"] = "EXPLORE_CHILD_TIMEOUT"
+    else:
+        try:
+            if type(raw) is not bytes or len(raw) > 4096:
+                raise ValueError("DIAGNOSTIC_INVALID")
+            event["diagnostics"] = validate_diagnostics(base._json(raw))
+            event["event"] = "EXPLORE_DIAGNOSTICS"
+        except Exception:
+            event["event"] = "EXPLORE_DIAGNOSTICS_UNAVAILABLE"
+    try:
+        print(json.dumps(event), file=sys.stderr, flush=True)
+    except OSError:
+        pass  # Never reinterpret an observed writer outcome due to logging.
+
+
 def invoke_role(profile, ordinal, root, role, preview=None):
     import pwd
 
@@ -256,9 +276,13 @@ def invoke_role(profile, ordinal, root, role, preview=None):
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             timeout=CHILD_TIMEOUT, check=False,
         )
+        _emit_diagnostics(result.stderr, ordinal, root, role)
         if len(result.stdout) > base.MAX_INPUT:
             raise RuntimeError("EXPLORE_CHILD_OUTPUT_INVALID")
         return result.returncode, base._json(result.stdout)
+    except subprocess.TimeoutExpired:
+        _emit_diagnostics(b"", ordinal, root, role, timeout=True)
+        raise  # Existing pending/HOLD semantics remain unchanged.
     finally:
         # Do not leave a usable slot after a child returns, even on timeout.
         # If invalidation itself fails, the persisted pending state stays HOLD.

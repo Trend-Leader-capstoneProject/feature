@@ -22,6 +22,7 @@ from app.trend_collection.searchapi_explore import (
     parse_related_topics,
     select_for_review,
 )
+from app.trend_collection.searchapi_explore_diagnostics import ExploreDiagnostics
 
 MAX_PREVIEW_AGE = timedelta(minutes=10)
 # EXP-R06: retain the role-local budget and reserve at least two attempts
@@ -143,20 +144,38 @@ class ExploreReviewAdapter:
     This staging module cannot establish operational authorization.
     """
 
-    def __init__(self, root, *, fetch, resolve: Resolver):
+    def __init__(self, root, *, fetch, resolve: Resolver, diagnostics=None):
         parameters(root)
         self._root = root
         self._fetch = fetch
         self._resolve = resolve
         self._used = False
+        self.diagnostics = diagnostics or ExploreDiagnostics()
 
     def _report(self):
         if self._used:
             raise ExploreError("EXPLORE_ROLE_BUDGET")
         self._used = True
-        return parse_related_topics(self._fetch(), root=self._root)
+        self.diagnostics.stage = "DISCOVERY"
+        report = parse_related_topics(self._fetch(), root=self._root)
+        self.diagnostics.discovered = len({
+            topic.topic_id for topic in report.top + report.rising
+        })
+        self.diagnostics.invalid_rows = report.invalid_rows
+        self.diagnostics.duplicate_rows = report.duplicate_rows
+        self.diagnostics.identity_conflict = len(report.conflicting_ids)
+        return report
 
     def _resolve_items(self, report, candidates):
+        self.diagnostics.stage = "CLASSIFICATION"
+        screened = {}
+        for item in candidates:
+            if item.topic_id not in report.conflicting_ids:
+                screened.setdefault(item.topic_id, item)
+        self.diagnostics.classification_rejected = sum(
+            classify_topic(item, root=self._root).category is None
+            for item in screened.values()
+        )
         evidence_by_id = {}
         attempted_ids = set()
         attempts = rising_attempts = top_count = 0
@@ -176,6 +195,12 @@ class ExploreReviewAdapter:
             attempted_ids.add(item.topic_id)
             attempts += 1
             rising_attempts += int(item.group == "rising")
+            self.diagnostics.evidence_attempted += 1
+            if item.group == "rising":
+                self.diagnostics.rising_attempted += 1
+            else:
+                self.diagnostics.top_attempted += 1
+            self.diagnostics.stage = "EVIDENCE"
             evidence = self._resolve(item, self._root)
             if _matches(item, self._root, evidence):
                 evidence_by_id[item.topic_id] = evidence
@@ -184,6 +209,9 @@ class ExploreReviewAdapter:
         counts = {}
         for evidence in evidence_by_id.values():
             counts[evidence.entity_key] = counts.get(evidence.entity_key, 0) + 1
+        self.diagnostics.entity_collision = sum(
+            counts[v.entity_key] > 1 for v in evidence_by_id.values()
+        )
         return {
             k: v for k, v in evidence_by_id.items()
             if counts[v.entity_key] == 1
@@ -199,11 +227,13 @@ class ExploreReviewAdapter:
         selected = select_for_review(
             report, independently_eligible_ids=frozenset(evidence),
         )
+        self.diagnostics.eligible = len(selected)
         return ReviewBatch(self._root, stamp, tuple(
             ReviewedTopic(item, evidence[item.topic_id]) for item in selected
         ))
 
     def verify(self, preview, now):
+        self.diagnostics.stage = "PREVIEW"
         stamp = _utc(now)
         if (type(preview) is not ReviewBatch or preview.root != self._root
                 or type(preview.items) is not tuple
@@ -234,6 +264,7 @@ class ExploreReviewAdapter:
                 continue
             candidates.append(item)
             seen.add(item.topic_id)
+        self.diagnostics.writer_mismatch = len(by_id) - len(candidates)
         fresh = self._resolve_items(report, candidates)
         eligible = frozenset(
             ident for ident, evidence in fresh.items()
@@ -241,7 +272,9 @@ class ExploreReviewAdapter:
             == (by_id[ident].evidence.entity_key, by_id[ident].evidence.parent,
                 by_id[ident].evidence.child)
         )
+        self.diagnostics.writer_mismatch += len(fresh) - len(eligible)
         selected = select_for_review(report, independently_eligible_ids=eligible)
+        self.diagnostics.eligible = len(selected)
         return ReviewBatch(self._root, stamp, tuple(
             ReviewedTopic(item, fresh[item.topic_id]) for item in selected
         ))

@@ -12,6 +12,7 @@ import sys
 from dataclasses import asdict, dataclass
 from datetime import timedelta
 from pathlib import Path
+from time import monotonic
 from uuid import uuid4
 
 from app.trend_collection.godot_release_collector import RateLimited
@@ -27,6 +28,7 @@ from app.trend_collection.searchapi_explore_adapter import (
     ReviewedTopic,
     SubjectEvidence,
 )
+from app.trend_collection.searchapi_explore_diagnostics import ExploreDiagnostics
 from app.trend_collection.searchapi_explore_evidence import ExploreEvidenceResolver
 from app.trend_collection.searchapi_explore_snapshot import project_field
 from app.trend_collection.supply_adapter import SupplyBlocked, utc
@@ -102,10 +104,12 @@ def _assert_launcher(slot):
         raise SupplyBlocked("EXPLORE_LAUNCHER_MISMATCH")
 
 
-def _adapter(slot):
+def _adapter(slot, diagnostics=None):
+    diagnostics = diagnostics or ExploreDiagnostics()
+    diagnostics.stage = "CLIENT_SETUP"
     client = base._searchapi_client(slot.role, explore_root=slot.root)
     resolver = ExploreEvidenceResolver(
-        slot.root,
+        slot.root, diagnostics=diagnostics,
         wikidata_factory=lambda: base._wikidata_client(slot.role, explore=True),
         igdb_query=(
             base._igdb_query(slot.role, explore_only=True)
@@ -114,6 +118,7 @@ def _adapter(slot):
     )
     return ExploreReviewAdapter(
         slot.root, fetch=client.explore_topics, resolve=resolver.resolve,
+        diagnostics=diagnostics,
     )
 
 
@@ -200,29 +205,42 @@ def _write_field(profile, slot, field, journal):
     return {"status": "COMMITTED", **asdict(counts)}
 
 
-def run_role(profile, slot, raw=None):
+def run_role(profile, slot, raw=None, *, diagnostics=None):
+    diagnostics = diagnostics or ExploreDiagnostics()
     _assert_current(profile, slot)
     if slot.role == "collect":
-        batch = _adapter(slot).collect(base.now_utc())
+        batch = _adapter(slot, diagnostics).collect(base.now_utc())
+        diagnostics.stage = "APPROVAL"
         _assert_current(profile, slot)
+        diagnostics.stage = "COMPLETE"
         if not batch.items:
             return {"status": "NO_ELIGIBLE_CANDIDATE"}
         return {"status": "REVIEW", "preview": _envelope(batch, slot)}
+    diagnostics.stage = "PREVIEW"
     journal = base.OperationalJournal(profile)
     journal.check_ready()
     preview = _preview(raw, slot)
-    fresh = _adapter(slot).verify(preview, base.now_utc())
+    fresh = _adapter(slot, diagnostics).verify(preview, base.now_utc())
+    diagnostics.stage = "APPROVAL"
     _assert_current(profile, slot)
     if not fresh.items:
+        diagnostics.stage = "COMPLETE"
         return {"status": "NO_ELIGIBLE_CANDIDATE"}
+    diagnostics.stage = "PROJECTION"
     field = project_field(fresh, slot=slot.ordinal, now=base.now_utc())
-    return _write_field(profile, slot, field, journal)
+    diagnostics.stage = "WRITE"
+    result = _write_field(profile, slot, field, journal)
+    if result["status"] == "COMMITTED":
+        diagnostics.stage = "COMPLETE"
+    return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("role", choices=("collect", "write"))
     args = parser.parse_args()
+    diagnostics = ExploreDiagnostics()
+    started = monotonic()
     try:
         with base.approved_cycle(args.role, explore=True) as profile:
             slot = _read_slot(profile, args.role)
@@ -231,7 +249,7 @@ def main():
                 base._json(base._bounded(sys.stdin.buffer))
                 if args.role == "write" else None
             )
-            result = run_role(profile, slot, raw)
+            result = run_role(profile, slot, raw, diagnostics=diagnostics)
     except (RateLimited, WikidataRateLimited) as exc:
         result = {
             "status": "HOLD", "reason": "RATE_LIMITED",
@@ -240,6 +258,12 @@ def main():
     except Exception:
         # No raw exceptions or upstream content in operational diagnostics.
         result = {"status": "HOLD", "reason": "EXPLORE_OPERATION_BLOCKED"}
+    # Separate bounded diagnostic channel. Stdout stays the strict outcome.
+    diagnostics.elapsed_ms = min(300_000, int((monotonic() - started) * 1000))
+    try:
+        print(json.dumps(asdict(diagnostics)), file=sys.stderr)
+    except OSError:
+        pass  # Observability failure is not a transaction outcome.
     print(json.dumps(result, ensure_ascii=False))
     return 0 if result["status"] in {
         "REVIEW", "COMMITTED", "NO_ELIGIBLE_CANDIDATE",
