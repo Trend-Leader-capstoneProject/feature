@@ -47,3 +47,16 @@ SearchApi 공식 계약 https://www.searchapi.io/docs/google-trends, https://www
 ## 운영 예산 개정 — 2026-11-30 (EXP-03 초기 실증 제한)
 
 사용자 WSL 운영 전환 승인 후 SearchApi 잔여 69 Credits 확인. 초기 WSL 실증은 최대 4개 Cycle(A/B/A/B), Cycle당 6회 선예약, 총 최대 24 SearchApi 요청. EXP-02 12h, EXP-09 48h, 독립 Writer 및 기존 승인 만료/Cooldown 유지. 보호 상태의 기존 ordinal을 선예약 카운터로 사용하며 empty/부분 성공/실패도 6회 차감(실제 소비량과 구분), 실행 전 원자적 저장, 재시작/Commit Unknown 시 자동 재실행 금지, 5번째 Cycle 및 슬롯 차단. 초기화 반복·상태 되돌리기·임의 상한 확대 금지. 잔여 45 Credits는 보고 시점의 예비분이며 실제 계정 잔여량 보장 아님. WSL과 Lightsail 동시 운영 금지, 후속 시연 예산은 별도 승인 및 계정 잔여량 확인. 기존 양 환경 Timer 중지 확인; 운영 적용 전 최신 CI/새 배포본/권한 검증 필요. 이 개정은 신규 외부 서비스·Lightsail 활성화·dev merge 승인 아님.
+
+## 2026-12-01 공급 적격률 개선 개정 — EXP-R01~06 (사용자 일괄 승인)
+
+기존 표본 268 root-unique 중 분류 제안 51, 동일 표본 단일 A/B 낙관 상한 24(실제 게시 수 아님). 아래 결정이 기존 EXP-05~07 중 충돌하는 범위만 대체한다. 기존 운영 승인·보호 상태·예산은 자동 확대하지 않는다.
+
+- EXP-R01 (EXP-05 개정): Rising 우선, Top은 남은 슬롯까지 보충, 분야별 전체 최대 5. 순위/점수 혼합 금지. Collector/Writer 동일 규칙. 역할당 최대 근거 시도 8, Rising 시도 6 유지.
+- EXP-R02 (EXP-06/07 개정): IT/디지털 구체 기술·제품·전문 서비스, 엔터테인먼트 구체 작품, 뷰티 구체 미용 제품의 근거 기반 범위 확대. 기존 CATEGORY_MASTER child만 사용, GAME/FOOD/FASHION 적격 분류 유지.
+- EXP-R03: 독립 개체·전문 산업/유형 근거 있는 기업·브랜드·플랫폼만 제한적으로 허용. 일반 기업/인물/스포츠/지역/의료/다이어트/모호 Topic 일괄 허용 금지. 확인되지 않은 QID/산업/유형 규칙은 구현하지 않는다.
+- EXP-R04: 정확한 외부 ID·유일 QID·명칭·독립 분류·GAME 등급·충돌 차단, Writer 재검증/최소 권한/Journal/HOLD 유지. 기존 승인에 없는 운영 적용은 별도 승인.
+- EXP-R05: 고정 단계·사유별 집계와 처리 시간만 관측, 비밀/원문/예외 원문 금지. 기존 child 결과 계약 및 미확정 Writer HOLD 유지; state/Journal schema 변경 최소화.
+- EXP-R06: 기존 SearchApi 1/root/role, 6/cycle, 4 cycle/24회 선예약, Wikidata/IGDB 시도 상한, timeout, 12h/48h 유지. 기존 운영 만료·ordinal·cooldown 보존.
+
+적격 조건·진단 보완은 집중 테스트 및 CI 후 운영 변경을 별도 승인한다. 실제 공급량 목표 30건 달성 보장 아님. 적격 부족 시 filler 금지. 현재 WSL Timer 중지 유지.

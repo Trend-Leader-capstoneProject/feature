@@ -14,6 +14,7 @@ from app.trend_collection.igdb_adapter import (
 )
 from app.trend_collection.searchapi_explore import (
     MAX_SELECTED,
+    MAX_TOP,
     ExploreError,
     Topic,
     classify_topic,
@@ -23,8 +24,8 @@ from app.trend_collection.searchapi_explore import (
 )
 
 MAX_PREVIEW_AGE = timedelta(minutes=10)
-# Staging bound, not an activated operational budget. Reserve two
-# opportunities for Top if Rising does not fill the five slots.
+# EXP-R06: retain the role-local budget and reserve at least two attempts
+# for Top if Rising does not fill the five slots.
 MAX_EVIDENCE_ATTEMPTS = 8
 MAX_RISING_ATTEMPTS = 6
 _DIGEST = re.compile(r"[a-f0-9]{64}\Z")
@@ -170,7 +171,7 @@ class ExploreReviewAdapter:
                 break
             if item.group == "rising" and rising_attempts == MAX_RISING_ATTEMPTS:
                 continue
-            if item.group == "top" and top_count == 2:
+            if item.group == "top" and top_count == MAX_TOP:
                 continue
             attempted_ids.add(item.topic_id)
             attempts += 1
@@ -218,7 +219,7 @@ class ExploreReviewAdapter:
             raise ExploreError("EXPLORE_PREVIEW_INVALID")
         by_id = {row.topic.topic_id: row for row in preview.items}
         if (len(by_id) != len(preview.items)
-                or sum(row.topic.group == "top" for row in preview.items) > 2):
+                or sum(row.topic.group == "top" for row in preview.items) > MAX_TOP):
             raise ExploreError("EXPLORE_PREVIEW_INVALID")
         report = self._report()
         candidates = []

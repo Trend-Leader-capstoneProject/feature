@@ -113,8 +113,8 @@ def test_category_proposals(root, title, kind, category):
     assert classify_topic(report.top[0], root=root).category == category
 
 
-@pytest.mark.parametrize("rising_count,expected", [(0, 2), (2, 4), (3, 5), (8, 5)])
-def test_selection_cap_and_rising_priority(rising_count, expected):
+@pytest.mark.parametrize("rising_count", [0, 1, 2, 3, 4, 5, 8])
+def test_selection_cap_and_rising_priority(rising_count):
     top = [row(f"t{i}", f"Phone T{i}", "Smartphone", position=i + 1)
            for i in range(8)]
     rising = [row(f"r{i}", f"Phone R{i}", "Smartphone", 100, rising=True,
@@ -125,8 +125,8 @@ def test_selection_cap_and_rising_priority(rising_count, expected):
             t.topic_id for t in report.top + report.rising
         ),
     )
-    assert len(selected) == expected
-    assert sum(t.group == "top" for t in selected) <= 2
+    assert len(selected) == 5
+    assert sum(t.group == "top" for t in selected) == max(0, 5 - rising_count)
     assert selected[:min(rising_count, 5)] == report.rising[:5]
 
 

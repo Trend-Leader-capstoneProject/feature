@@ -120,3 +120,35 @@ def test_top_scan_skips_nonmatching_rows_and_reserves_attempts():
     assert len(selected.items) == 2
     assert all(item.topic.group == "top" for item in selected.items)
     assert resolve.call_count == 8
+
+
+@pytest.mark.parametrize("rising_count", [0, 1, 2, 3, 4, 5])
+def test_top_fills_remaining_slots_and_writer_revalidates(rising_count):
+    data = response(range(1, rising_count + 1))
+    data["related_topics"]["top"] = [
+        {"id": f"/m/t{i}", "title": f"Phone T{i}", "type": "Smartphone",
+         "position": i, "value": "100", "extracted_value": 100}
+        for i in range(1, 9)
+    ]
+    collector_fetch = Mock(return_value=data)
+    collector_resolve = Mock(side_effect=evidence)
+    collector = ExploreReviewAdapter(
+        "IT_DIGITAL", fetch=collector_fetch, resolve=collector_resolve,
+    )
+    preview = collector.collect(NOW)
+    assert len(preview.items) == 5
+    assert [item.topic.group for item in preview.items] == (
+        ["rising"] * rising_count + ["top"] * (5 - rising_count)
+    )
+    collector_fetch.assert_called_once()
+    assert collector_resolve.call_count == 5
+
+    writer_fetch = Mock(return_value=data)
+    writer_resolve = Mock(side_effect=evidence)
+    writer = ExploreReviewAdapter(
+        "IT_DIGITAL", fetch=writer_fetch, resolve=writer_resolve,
+    )
+    fresh = writer.verify(preview, NOW + timedelta(minutes=1))
+    assert fresh.items == preview.items
+    writer_fetch.assert_called_once()
+    assert writer_resolve.call_count == 5

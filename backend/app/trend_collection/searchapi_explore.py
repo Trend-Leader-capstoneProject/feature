@@ -16,7 +16,7 @@ INITIAL_MAX_CYCLES = 4
 SEARCHAPI_CYCLE_RESERVATION = 6
 MAX_ROWS = 100
 MAX_SELECTED = 5
-MAX_TOP = 2
+MAX_TOP = MAX_SELECTED  # EXP-R01: fill unused slots after Rising.
 _ID = re.compile(r"/(?:m|g)/[A-Za-z0-9_]{1,96}\Z")
 # Type mappings are classification proposals, never publication eligibility.
 _TYPES = {
@@ -227,7 +227,7 @@ def classify_topic(topic: Topic, *, root: str) -> ClassificationProposal:
 def select_for_review(
     report: ExploreReport, *, independently_eligible_ids: frozenset[str],
 ) -> tuple[Topic, ...]:
-    """Rising first, top <=2, total <=5; caller's IDs are not authorization.
+    """Rising first, Top fills unused slots; total <=5. IDs are not authorization.
 
     The future independent Writer must revalidate evidence and identity.
     Unknown/ambiguous classifications may be resolved in that separate layer.
