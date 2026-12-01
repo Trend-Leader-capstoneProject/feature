@@ -109,6 +109,91 @@ def test_human_and_cross_root_claims_blocked():
         assert adapter.resolve(topic, "FASHION") is None
 
 
+@pytest.mark.parametrize("root,kind,cls,child", [
+    ("IT_DIGITAL", "Semiconductor device", "Q175805", "PC·하드웨어"),
+    ("ENTERTAINMENT", "TV program", "Q15416", "기타"),
+    ("ENTERTAINMENT", "Film", "Q11424", "영화"),
+    ("ENTERTAINMENT", "Album", "Q482994", "음악"),
+    ("ENTERTAINMENT", "Song", "Q7366", "음악"),
+    ("ENTERTAINMENT", "Webtoon", "Q7978994", "웹툰·애니메이션"),
+    ("ENTERTAINMENT", "Anime television series", "Q63952888", "웹툰·애니메이션"),
+    ("BEAUTY", "Skin care product", "Q117207471", "스킨케어"),
+    ("BEAUTY", "Lipstick", "Q184191", "메이크업"),
+    ("BEAUTY", "Hair care product", "Q50430027", "헤어"),
+    ("BEAUTY", "Nail polish", "Q223807", "네일"),
+])
+def test_expanded_types_require_direct_matching_evidence(root, kind, cls, child):
+    topic = Topic("/m/example", "Fixture Subject", kind, "top", 1, 100)
+    data = entity(
+        topic.title, "Q123", "P646", topic.topic_id,
+        P31=[item_claim("P31", cls)],
+    )
+    good, client = resolver(root, data)
+    assert good.resolve(topic, root).child == child
+    client.find_topic.assert_called_once_with(topic.topic_id)
+    data["claims"]["P31"].append(item_claim("P31", "Q5"))
+    bad, _ = resolver(root, data)
+    assert bad.resolve(topic, root) is None
+
+
+@pytest.mark.parametrize("root,kind,industry", [
+    ("IT_DIGITAL", "Consumer electronics company", "Q5358497"),
+    ("BEAUTY", "Retail company", "Q12752882"),
+    ("BEAUTY", "Cosmetics brand", "Q12752882"),
+])
+def test_specialist_requires_specific_industry(root, kind, industry):
+    topic = Topic("/m/example", "Fixture Company", kind, "top", 1, 100)
+    data = entity(
+        topic.title, "Q123", "P646", topic.topic_id,
+        P31=[item_claim("P31", "Q783794")],
+        P452=[item_claim("P452", industry)],
+    )
+    good, _ = resolver(root, data)
+    assert good.resolve(topic, root).child == "기타"
+    for industries in ([], ["Q123456"], [industry, "Q123456"]):
+        data["claims"]["P452"] = [
+            item_claim("P452", value) for value in industries
+        ]
+        bad, _ = resolver(root, data)
+        assert bad.resolve(topic, root) is None
+    qualified = item_claim("P452", industry)
+    qualified["qualifiers"] = {"P582": []}
+    data["claims"]["P452"] = [qualified]
+    bad, _ = resolver(root, data)
+    assert bad.resolve(topic, root) is None
+
+
+def test_generic_work_and_adult_genre_not_eligible():
+    topic = Topic("/m/example", "Album", "Album", "top", 1, 100)
+    adapter, client = resolver("ENTERTAINMENT", {})
+    assert adapter.resolve(topic, "ENTERTAINMENT") is None
+    client.find_topic.assert_not_called()
+
+    film = Topic("/m/example", "Fixture Film", "Film", "top", 1, 100)
+    data = entity(
+        film.title, "Q123", "P646", film.topic_id,
+        P31=[item_claim("P31", "Q11424")],
+        P136=[item_claim("P136", "Q185529")],
+    )
+    bad, _ = resolver("ENTERTAINMENT", data)
+    assert bad.resolve(film, "ENTERTAINMENT") is None
+
+
+def test_semiconductor_exact_concept_not_a_generic_topic_bypass():
+    topic = Topic("/m/example", "Semiconductor", "Topic", "rising", 1, 20)
+    data = entity(topic.title, "Q11456", "P646", topic.topic_id)
+    good, _ = resolver("IT_DIGITAL", data)
+    assert good.resolve(topic, "IT_DIGITAL").child == "PC·하드웨어"
+    data["id"] = "Q123"
+    bad, _ = resolver("IT_DIGITAL", data)
+    assert bad.resolve(topic, "IT_DIGITAL") is None
+
+    unknown = Topic("/m/example", "Unclassified", "Topic", "rising", 1, 20)
+    bad, client = resolver("IT_DIGITAL", data)
+    assert bad.resolve(unknown, "IT_DIGITAL") is None
+    client.find_topic.assert_not_called()
+
+
 def game():
     return {
         "id": 123, "name": "Fixture Quest",

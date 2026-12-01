@@ -25,6 +25,7 @@ _MID = re.compile(r"/[mg]/[A-Za-z0-9_]{1,96}\Z")
 _EXACT = {
     "Q11660": ("IT_DIGITAL", "인공지능"),  # artificial intelligence
     "Q4439": ("IT_DIGITAL", "PC·하드웨어"),  # hard disk
+    "Q11456": ("IT_DIGITAL", "PC·하드웨어"),  # semiconductor
     "Q131746": ("BEAUTY", "향수"),  # perfume
     "Q131207": ("BEAUTY", "기타"),  # cosmetics
     "Q22676": ("FASHION", "신발"),  # shoe
@@ -38,8 +39,49 @@ _CLASSES = {
     "Q40050": ("FOOD", "식품·음료"),  # drink
     "Q17517": ("IT_DIGITAL", "모바일·스마트폰"),  # mobile phone
     "Q620615": ("IT_DIGITAL", "소프트웨어·앱"),  # mobile app
+    "Q175805": ("IT_DIGITAL", "PC·하드웨어"),  # semiconductor device
     "Q131746": ("BEAUTY", "향수"),  # perfume
     "Q131207": ("BEAUTY", "기타"),  # cosmetics
+    "Q117207471": ("BEAUTY", "스킨케어"),  # skin care product
+    "Q184191": ("BEAUTY", "메이크업"),  # lipstick
+    "Q324120": ("BEAUTY", "메이크업"),  # mascara
+    "Q50430027": ("BEAUTY", "헤어"),  # hair care product
+    "Q223807": ("BEAUTY", "네일"),  # nail polish
+}
+# EXP-R02: concrete works need direct instance-of evidence, not merely
+# subclass-of or an ambiguous title. Q18011172 (film project) remains in
+# the existing resolver; Q11424 is the distinct film class.
+_WORK_CLASSES = {
+    "Q11424": ("ENTERTAINMENT", "영화"),  # film
+    "Q482994": ("ENTERTAINMENT", "음악"),  # album
+    "Q7366": ("ENTERTAINMENT", "음악"),  # song
+    "Q581714": ("ENTERTAINMENT", "웹툰·애니메이션"),  # animated series
+    "Q63952888": ("ENTERTAINMENT", "웹툰·애니메이션"),  # anime TV series
+    "Q7978994": ("ENTERTAINMENT", "웹툰·애니메이션"),  # webtoon
+}
+# Explicit adult class/genre anchors; this is not a comprehensive rating
+# system. Existing GAME rating requirements are unchanged.
+_ADULT_WORK = frozenset({
+    "Q185529", "Q22893848", "Q599558", "Q2275499", "Q16254232",
+    "Q172067", "Q136926229", "Q291", "Q181001",
+})
+_BUSINESS_CLASSES = frozenset({
+    "Q783794",  # company
+    "Q4830453",  # business
+    "Q6881511",  # enterprise
+    "Q891723",  # public company
+    "Q18388277",  # technology company
+    "Q1058914",  # software company
+    "Q431289",  # brand
+})
+_ORGANIZATION = "Q43229"
+_INDUSTRY_CLASSES = {
+    "Q5358497": ("IT_DIGITAL", "기타"),  # electronics industry
+    "Q132898730": ("IT_DIGITAL", "기타"),  # computer hardware industry
+    "Q73768396": ("IT_DIGITAL", "기타"),  # consumer electronics industry
+    "Q880371": ("IT_DIGITAL", "기타"),  # software industry
+    "Q2986369": ("IT_DIGITAL", "기타"),  # semiconductor industry
+    "Q12752882": ("BEAUTY", "기타"),  # cosmetics industry
 }
 
 
@@ -175,6 +217,10 @@ def _pair(qid, types, parents, genres, proposal):
         pair = _EXACT[qid]
     else:
         pair = _category(types, parents, genres)
+        if pair is None and types and not parents and types <= _WORK_CLASSES.keys():
+            pairs = {_WORK_CLASSES[value] for value in types}
+            if len(pairs) == 1:
+                pair = next(iter(pairs))
         if pair is None:
             # Require a direct known class. Unknown other classes are not
             # silently treated as approved, and cross-root anchors conflict.
@@ -193,6 +239,25 @@ def _pair(qid, types, parents, genres, proposal):
     if proposal == (pair[0], "기타") and pair[1] in {"드라마", "예능"}:
         return pair
     return None
+
+
+def _specialist_pair(claims, types, parents, genres, proposal):
+    # Never infer a specialist from a company/brand label or generic retail.
+    if (not types.intersection(_BUSINESS_CLASSES) or parents or genres
+            or not types <= (_BUSINESS_CLASSES | {_ORGANIZATION})):
+        return None
+    industries, unknown = _facts(claims, "P452")
+    if unknown or not industries or not industries <= _INDUSTRY_CLASSES.keys():
+        return None
+    # A qualified industry can be historical or conditional; do not use it
+    # as evidence of the current specialist without a qualifier policy.
+    if any(row.get("qualifiers") for row in claims["P452"]
+           if row["rank"] != "deprecated"):
+        return None
+    pairs = {_INDUSTRY_CLASSES[value] for value in industries}
+    if pairs != {proposal}:
+        return None
+    return proposal, sorted(industries)
 
 
 def game_slug_query(slug):
@@ -219,7 +284,8 @@ class ExploreEvidenceResolver:
         if (type(topic) is not Topic or root != self._root
                 or not _MID.fullmatch(topic.topic_id)):
             raise SupplyBlocked("EXPLORE_EVIDENCE_REQUEST_INVALID")
-        proposal = classify_topic(topic, root=root).category
+        classification = classify_topic(topic, root=root)
+        proposal = classification.category
         if proposal is None:
             return None
         if self._attempts >= MAX_EVIDENCE_ATTEMPTS:
@@ -264,7 +330,16 @@ class ExploreEvidenceResolver:
                 topic.topic_id, topic.title, topic.kind, root, game.child,
                 game.entity_key, _digest(proof),
             )
-        pair = _pair(qid, types, parents, genres, proposal)
+        if root == "ENTERTAINMENT" and (types | parents | genres) & _ADULT_WORK:
+            return None
+        if classification.reason == "NEEDS_INDUSTRY_EVIDENCE":
+            specialist = _specialist_pair(claims, types, parents, genres, proposal)
+            if specialist is None:
+                return None
+            pair, industries = specialist
+            proof["industries"] = industries
+        else:
+            pair = _pair(qid, types, parents, genres, proposal)
         if pair is None:
             return None
         proof["category"] = pair

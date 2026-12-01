@@ -23,6 +23,7 @@ _TYPES = {
     "smartphone": ("IT_DIGITAL", "모바일·스마트폰"),
     "computer": ("IT_DIGITAL", "PC·하드웨어"),
     "computer peripheral": ("IT_DIGITAL", "PC·하드웨어"),
+    "semiconductor device": ("IT_DIGITAL", "PC·하드웨어"),
     "programming language": ("IT_DIGITAL", "소프트웨어·앱"),
     "software": ("IT_DIGITAL", "소프트웨어·앱"),
     "video game": ("GAME", "기타"),
@@ -32,7 +33,14 @@ _TYPES = {
     "south korean tv series": ("ENTERTAINMENT", "드라마"),
     "television series": ("ENTERTAINMENT", "기타"),
     "tv show": ("ENTERTAINMENT", "기타"),
+    "tv program": ("ENTERTAINMENT", "기타"),
+    "television program": ("ENTERTAINMENT", "기타"),
     "film": ("ENTERTAINMENT", "영화"),
+    "album": ("ENTERTAINMENT", "음악"),
+    "song": ("ENTERTAINMENT", "음악"),
+    "animated series": ("ENTERTAINMENT", "웹툰·애니메이션"),
+    "anime television series": ("ENTERTAINMENT", "웹툰·애니메이션"),
+    "webtoon": ("ENTERTAINMENT", "웹툰·애니메이션"),
     "garment": ("FASHION", "의류"),
     "clothing": ("FASHION", "의류"),
     "shoe": ("FASHION", "신발"),
@@ -43,11 +51,36 @@ _TYPES = {
     "dish": ("FOOD", "기타"),
     "food": ("FOOD", "기타"),
     "pancake": ("FOOD", "기타"),
+    "skin care product": ("BEAUTY", "스킨케어"),
+    "lipstick": ("BEAUTY", "메이크업"),
+    "mascara": ("BEAUTY", "메이크업"),
+    "hair care product": ("BEAUTY", "헤어"),
+    "nail polish": ("BEAUTY", "네일"),
 }
+# EXP-R03: proposals only; a typed retailer is not a beauty business
+# without independent, specific industry evidence.
+_SPECIALIST_TYPES = {
+    "it company": ("IT_DIGITAL", "기타"),
+    "technology corporation": ("IT_DIGITAL", "기타"),
+    "technology company": ("IT_DIGITAL", "기타"),
+    "consumer electronics company": ("IT_DIGITAL", "기타"),
+    "software company": ("IT_DIGITAL", "기타"),
+    "technology brand": ("IT_DIGITAL", "기타"),
+    "cosmetics company": ("BEAUTY", "기타"),
+    "cosmetics brand": ("BEAUTY", "기타"),
+    "beauty brand": ("BEAUTY", "기타"),
+    "cosmetics retailer": ("BEAUTY", "기타"),
+    "retail company": ("BEAUTY", "기타"),
+}
+_GENERIC_WORK = frozenset({
+    "album", "song", "anime", "webtoon", "animated series",
+    "anime television series", "tv program", "television program",
+})
 # Exact label+type pairs disambiguate common generic upstream types.
 _EXACT = {
     ("artificial intelligence", "professional field"): ("IT_DIGITAL", "인공지능"),
     ("computer memory", "topic"): ("IT_DIGITAL", "PC·하드웨어"),
+    ("semiconductor", "topic"): ("IT_DIGITAL", "PC·하드웨어"),
     ("hard disk drive", "computer peripheral"): ("IT_DIGITAL", "PC·하드웨어"),
     ("winter coat", "topic"): ("FASHION", "의류"),
     ("perfume", "topic"): ("BEAUTY", "향수"),
@@ -210,17 +243,26 @@ def classify_topic(topic: Topic, *, root: str) -> ClassificationProposal:
     """Only a category hint; no automatic approval based on provider type."""
     parameters(root)
     title, kind = _key(topic.title), _key(topic.kind)
-    if title in _GENERIC:
+    if title in _GENERIC or (
+        root == "ENTERTAINMENT" and title in _GENERIC_WORK
+    ):
         return ClassificationProposal(None, "GENERIC_TOPIC")
     if re.fullmatch(r"\d{4} film", kind):
         category = ("ENTERTAINMENT", "영화")
     else:
-        category = _EXACT.get((title, kind), _TYPES.get(kind))
+        category = _EXACT.get(
+            (title, kind), _TYPES.get(kind, _SPECIALIST_TYPES.get(kind)),
+        )
     if category is None:
         return ClassificationProposal(None, "NEEDS_EVIDENCE")
     if category[0] != root:
         return ClassificationProposal(None, "CATEGORY_CONFLICT")
-    reason = "NEEDS_GAME_EVIDENCE" if root == "GAME" else "TYPE_PROPOSAL"
+    if root == "GAME":
+        reason = "NEEDS_GAME_EVIDENCE"
+    elif kind in _SPECIALIST_TYPES:
+        reason = "NEEDS_INDUSTRY_EVIDENCE"
+    else:
+        reason = "TYPE_PROPOSAL"
     return ClassificationProposal(category, reason)
 
 
