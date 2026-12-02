@@ -2,7 +2,7 @@
 
 > 2026-12-02 KST | AI-Led Delivery Mode | 비상업 대학 졸업작품 시연 전용(재평가 종료 또는 늦어도 2026-12-15 23:59 KST까지).
 > 최근 통합 기준: PR #143 merge commit a83e1ae7589f713455fac9d0c2b68cc91bcf0a48. 최신 dev HEAD는 재개 시 조회한다.
-> 현재 작업: PR #142 Explore P0-7 B-1 단회 실행·Journal·API 사후 검증 완료(2026-12-02); A/B 최초 공급 7/30, GAME/FOOD 0. P0-8-1~5 검토 및 EXP-R07~10/12 사용자 일괄 승인; P0-9 Phase 1 코드/합성 시험 작성, CI 확인 필요. R11 별도 비게시 탐색 설계 병행(외부 호출 미승인). WSL Timer 중지, A-2/B-2 추가 실행·정책 변경·Lightsail·dev merge 별도 승인. 기존 이미지/기사/Android 및 STEP 10 APK OPEN 유지.
+> 현재 작업: PR #142 Explore P0-7 B-1 단회 실행·Journal·API 사후 검증 완료(2026-12-02); A/B 최초 공급 7/30, GAME/FOOD 0. P0-8-1~5 검토 및 EXP-R07~10/12 사용자 일괄 승인; P0-9 Phase 1 코드 및 CI 통과, 보호 Backend 적용/재실증 별도 승인 대기. R11 별도 비게시 탐색 설계 병행(외부 호출 미승인). WSL Timer 중지, A-2/B-2 추가 실행·정책 변경·Lightsail·dev merge 별도 승인. 기존 이미지/기사/Android 및 STEP 10 APK OPEN 유지.
 > 역할: 진행 상태 및 다음 작업의 인덱스. 승인 증거/설계 계약 자체를 대체하지 않음.
 
 ## 최신 시연 인수인계 (2026-11-28, 이전 진행 기록보다 우선)
@@ -327,3 +327,5 @@
 
 
 - **2026-12-02 P0-8 설계 승인 및 P0-9 Phase 1 구현 제출**: 사용자 EXP-R07~10/12 일괄 승인, 설계 병행 허용. 기존 FROZEN 부록에 결정 기록. 직접 분류 근거 FOOD 3/FASHION 2 클래스, GAME series 사전 제외, IT site 유형 중 직접 unqualified web portal Q186165만 독립 허용, 그룹 내 고정 구체성 우선 검증(최종 provider rank 보존), 기존 집계 세분화 및 상위 합 검증. 실제 공개 근거 대조 후 제한 확장; 일반 Topic/website/인물/충돌/게임 등급 조건 완화 없음. 합성 회귀 시험 작성. R11 cat 변경은 source_url 및 기존 refresh exact URL 조건 영향 확인, 별도 비게시 실증/정책 결정 전 구현하지 않음. 기존 제품 runtime 055df5e/API ee0150c, ordinal2/reserved12/Journal8/58 Credits 마지막 사용자 실측, Timer disabled/승인 만료 유지. 새 코드의 실제 pytest/Ruff/CI 결과 미확보; 운영 배포·새 API 요청·DB·권한·dev merge 없음. 다음: CI 및 변경 영향 검증 → 남은 A-2/B-2 적용/실행 별도 승인. 원본 후보 데이터 저장소 미포함.
+
+- **2026-12-02 P0-9 Phase 1 검증 완료(코드 수준)**: 제품 commit 2d4dc18fe6a3b72e33d1c73851b6d4352ef17b00, CI run 46809841507 completed/success, 해당 SHA의 Backend Ruff+pytest 일반 회귀, Frontend TypeScript+Jest, S0/S1 독립 프로세스 작업 모두 success 직접 확인(테스트 개수는 로그 미조회로 미기재). Git Tree 원격 diff 계획 10개(제품4/시험4/문서2) 일치, ref fast-forward/예상 HEAD 확인, dev 불변. 초기 patch 역적용 검사 중 중복 문맥으로 쓰기 전 중단 후 위치 기반 역적용 검증으로 해결. 직접 git clone은 환경 DNS 실패, 로컬 pytest 미실행; CI 실제 실행 증거 사용. 동일 11/30 표본 JS 재현: 분류 제안 54→52(IT6→8, GAME18→14, ENT3/FOOD18/FASHION6/BEAUTY3 불변); IT website형 2건 검증 진입 가능, GAME series 4건 사전 제외, 최대 실패 경로 기존 series 검증 슬롯 대신 개별 게임 1건 진입. 실제 독립 적격률/게시량·새 표본 효과 미확정, 후보 수 감소 자체를 성능 악화로 간주하지 않음. R07 독립 근거 보완은 초기 제안 수에 반영되지 않음. R09 일반 Topic/website 자동 승인 아님, 직접 portal P31 검증 조건 필요. R10 구체성 우선순위는 제한적 힌트, 완전한 정보 가치 판별 아님. R12 20 세부 카운터·상위 합계 검증, 기존 stderr 제한/DB/API/Journal/예산 유지; 기존 사전점검 Helper의 진단 pin·ordinal 조건은 새 적용 시 수정 검토. R11 병행 검토: 고정 cat/q 검증, source_url(root), Writer exact source_url/collected_at Refresh 조건으로 세부 cat 운영 전환은 별도 계약 필요. 후보 비교 비게시 probe(동일 시점 대분류/세부 cat 쌍, 분야 적합/구체성/중복/검증 적격 비교)는 별도 요청 예산·사용자 승인 후; 이번 미호출. 기존 58 Credits/ordinal2/reserved12/Journal8/Timer disabled/12월15일 만료 사용자 실측 보존. 실제 새 보호 Backend 배포, A-2/B-2 실행, 권한·DB·Lightsail·dev merge 없음. 다음은 새 제품 tree/기존 백업·상태 호환 검토 및 기존 승인된 WSL 범위 보호 Backend 교체 승인; 운영 데이터 변경은 별도.
