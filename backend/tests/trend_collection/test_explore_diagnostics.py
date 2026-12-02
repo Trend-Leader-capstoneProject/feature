@@ -47,8 +47,10 @@ def test_empty_candidate_diagnostics_distinguish_classification_and_identity():
     assert not adapter.collect(NOW).items
     assert diagnostics.discovered == 2
     assert diagnostics.classification_rejected == 1
+    assert diagnostics.classification_unknown_type == 1
     assert diagnostics.evidence_attempted == 1
     assert diagnostics.identity_rejected == 1
+    assert diagnostics.identity_lookup_rejected == 1
     assert diagnostics.eligible == 0
     assert diagnostics.top_attempted == 1
     assert validate_diagnostics(asdict(diagnostics)) == asdict(diagnostics)
@@ -59,6 +61,10 @@ def test_empty_candidate_diagnostics_distinguish_classification_and_identity():
     {"stage": "arbitrary secret"}, {"elapsed_ms": True},
     {"evidence_attempted": 9}, {"eligible": -1},
     {"arbitrary": "secret"}, {"rising_attempted": 1},
+    {"classification_unknown_type": 1},
+    {"identity_name_mismatch": 1},
+    {"category_mapping_unknown": 1},
+    {"game_binding_rejected": 1},
 ])
 def test_invalid_diagnostic_fields_rejected(change):
     with pytest.raises(ValueError, match="DIAGNOSTIC_INVALID"):
@@ -122,3 +128,9 @@ def test_role_stdout_contract_and_diagnostic_stage(monkeypatch, capsys, blocked)
     assert validate_diagnostics(json.loads(output.err))["stage"] == (
         "WIKIDATA" if blocked else "COMPLETE"
     )
+
+
+def test_expanded_diagnostic_record_fits_existing_stderr_bound():
+    record = asdict(ExploreDiagnostics(stage="COMPLETE"))
+    assert len(json.dumps(record).encode()) <= 4096
+    assert validate_diagnostics(record) == record

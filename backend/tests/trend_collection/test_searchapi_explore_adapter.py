@@ -152,3 +152,41 @@ def test_top_fills_remaining_slots_and_writer_revalidates(rising_count):
     assert fresh.items == preview.items
     writer_fetch.assert_called_once()
     assert writer_resolve.call_count == 5
+
+
+def test_concrete_candidates_use_existing_budget_before_broad_topics():
+    data = response(range(2, 10))
+    data["related_topics"]["rising"].insert(0, {
+        "id": "/m/broad", "title": "Semiconductor", "type": "Topic",
+        "position": 1, "value": "+100%", "extracted_value": 100,
+    })
+    resolve = Mock(return_value=None)
+    adapter = ExploreReviewAdapter(
+        "IT_DIGITAL", fetch=lambda: data, resolve=resolve,
+    )
+    assert not adapter.collect(NOW).items
+    assert [call.args[0].topic_id for call in resolve.call_args_list] == [
+        f"/m/{i}" for i in range(2, 8)
+    ]
+    assert adapter.diagnostics.evidence_attempted == 6
+
+
+def test_game_series_does_not_consume_evidence_budget():
+    data = {
+        "search_metadata": {"status": "Success"},
+        "search_parameters": parameters("GAME"),
+        "related_topics": {"top": [], "rising": [
+            {"id": "/m/series", "title": "Fixture Series",
+             "type": "Video game series", "value": "+100%",
+             "extracted_value": 100},
+            {"id": "/m/game", "title": "Fixture Game",
+             "type": "Video game", "value": "+100%",
+             "extracted_value": 100},
+        ]},
+    }
+    resolve = Mock(return_value=None)
+    adapter = ExploreReviewAdapter("GAME", fetch=lambda: data, resolve=resolve)
+    assert not adapter.collect(NOW).items
+    resolve.assert_called_once()
+    assert resolve.call_args.args[0].topic_id == "/m/game"
+    assert adapter.diagnostics.classification_game_series == 1

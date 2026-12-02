@@ -18,6 +18,7 @@ from app.trend_collection.searchapi_explore import (
     ExploreError,
     Topic,
     classify_topic,
+    evidence_order,
     parameters,
     parse_related_topics,
     select_for_review,
@@ -84,7 +85,7 @@ def _matches(topic, root, evidence):
             or not _DIGEST.fullmatch(evidence.digest)):
         return False
     proposal = classify_topic(topic, root=root)
-    if proposal.reason in {"GENERIC_TOPIC", "CATEGORY_CONFLICT"}:
+    if proposal.category is None:
         return False
     if root == "GAME":
         # Only the independently fetched game metadata gate may establish
@@ -93,8 +94,6 @@ def _matches(topic, root, evidence):
                 is not None and evidence.child in {
                     "모바일 게임", "PC 게임", "콘솔 게임", "기타",
                 })
-    if proposal.category is None:
-        return False
     return proposal.category == (root, evidence.child) or (
         proposal.category == (root, "기타")
         and evidence.child in {"한식", "중식", "일식", "양식", "드라마", "예능"}
@@ -172,10 +171,19 @@ class ExploreReviewAdapter:
         for item in candidates:
             if item.topic_id not in report.conflicting_ids:
                 screened.setdefault(item.topic_id, item)
-        self.diagnostics.classification_rejected = sum(
-            classify_topic(item, root=self._root).category is None
-            for item in screened.values()
-        )
+        for item in screened.values():
+            proposal = classify_topic(item, root=self._root)
+            if proposal.category is not None:
+                continue
+            self.diagnostics.classification_rejected += 1
+            if proposal.reason == "GENERIC_TOPIC":
+                self.diagnostics.classification_generic += 1
+            elif proposal.reason == "CATEGORY_CONFLICT":
+                self.diagnostics.classification_root_conflict += 1
+            elif proposal.reason == "GAME_SERIES_EXCLUDED":
+                self.diagnostics.classification_game_series += 1
+            else:
+                self.diagnostics.classification_unknown_type += 1
         evidence_by_id = {}
         attempted_ids = set()
         attempts = rising_attempts = top_count = 0
@@ -221,9 +229,7 @@ class ExploreReviewAdapter:
         stamp = _utc(now)
         report = self._report()
         # Scan past ineligible Top rows; cap accepted Top topics, not raw rows.
-        ordered = sorted(report.rising, key=lambda item: item.position)
-        ordered += sorted(report.top, key=lambda item: item.position)
-        evidence = self._resolve_items(report, ordered)
+        evidence = self._resolve_items(report, evidence_order(report))
         selected = select_for_review(
             report, independently_eligible_ids=frozenset(evidence),
         )
@@ -254,9 +260,7 @@ class ExploreReviewAdapter:
         report = self._report()
         candidates = []
         seen = set()
-        for item in sorted(report.rising, key=lambda row: row.position) + sorted(
-            report.top, key=lambda row: row.position,
-        ):
+        for item in evidence_order(report):
             old = by_id.get(item.topic_id)
             if old is None or item.topic_id in seen:
                 continue

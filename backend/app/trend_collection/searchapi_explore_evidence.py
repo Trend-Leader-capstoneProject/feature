@@ -34,6 +34,11 @@ _EXACT = {
 _CLASSES = {
     "Q11460": ("FASHION", "의류"),  # clothing
     "Q22676": ("FASHION", "신발"),  # shoe
+    "Q161928": ("FASHION", "신발"),  # footwear
+    "Q4388799": ("FASHION", "의류"),  # outerwear
+    "Q41415": ("FOOD", "기타"),  # soup
+    "Q11559422": ("FOOD", "기타"),  # seafood dish
+    "Q1062483": ("FOOD", "기타"),  # jjigae
     "Q746549": ("FOOD", "기타"),  # dish
     "Q19861951": ("FOOD", "기타"),  # type of food or dish
     "Q2095": ("FOOD", "기타"),  # food
@@ -193,6 +198,7 @@ def _bound_entity(topic, entity, diagnostics=None):
     diagnostics = diagnostics or ExploreDiagnostics()
     if type(entity) is not dict or entity.get("type") != "item":
         diagnostics.identity_rejected += 1
+        diagnostics.identity_invalid_entity += 1
         return None
     qid = entity.get("id")
     if type(qid) is not str or not _QID.fullmatch(qid):
@@ -200,42 +206,50 @@ def _bound_entity(topic, entity, diagnostics=None):
     claims = entity.get("claims")
     if claims == []:
         diagnostics.identity_rejected += 1
+        diagnostics.identity_invalid_entity += 1
         return None
     if type(claims) is not dict:
         raise SupplyBlocked("EXPLORE_ENTITY_CLAIMS_INVALID")
     prop = "P646" if topic.topic_id.startswith("/m/") else "P2671"
     if topic.topic_id not in _external_values(claims, prop):
         diagnostics.identity_rejected += 1
+        diagnostics.identity_id_mismatch += 1
         return None
     if not _name_matches(entity, topic.title):
         diagnostics.identity_rejected += 1
+        diagnostics.identity_name_mismatch += 1
         return None
     types, unknown_t = _facts(claims, "P31")
     parents, unknown_p = _facts(claims, "P279")
     genres, unknown_g = _facts(claims, "P136")
     if unknown_t or unknown_p or unknown_g or "Q5" in types | parents:
         diagnostics.category_rejected += 1
+        diagnostics.category_claim_rejected += 1
         return None
     return qid, claims, types, parents, genres
 
 
-def _pair(qid, types, parents, genres, proposal):
+def _pair(qid, types, parents, genres, proposal, diagnostics):
     if qid in _EXACT:
         pair = _EXACT[qid]
     else:
         pair = _category(types, parents, genres)
         if pair is None and types and not parents and types <= _WORK_CLASSES.keys():
             pairs = {_WORK_CLASSES[value] for value in types}
-            if len(pairs) == 1:
-                pair = next(iter(pairs))
+            if len(pairs) != 1:
+                diagnostics.category_mapping_conflict += 1
+                return None
+            pair = next(iter(pairs))
         if pair is None:
             # Require a direct known class. Unknown other classes are not
             # silently treated as approved, and cross-root anchors conflict.
             classes = types | parents
             if not classes or not classes <= _CLASSES.keys():
+                diagnostics.category_mapping_unknown += 1
                 return None
             pairs = {_CLASSES[value] for value in classes}
             if len(pairs) != 1:
+                diagnostics.category_mapping_conflict += 1
                 return None
             pair = next(iter(pairs))
     if pair == proposal:
@@ -245,6 +259,7 @@ def _pair(qid, types, parents, genres, proposal):
         return proposal
     if proposal == (pair[0], "기타") and pair[1] in {"드라마", "예능"}:
         return pair
+    diagnostics.category_mapping_mismatch += 1
     return None
 
 
@@ -303,6 +318,7 @@ class ExploreEvidenceResolver:
         entity = self._wikidata_factory().find_topic(topic.topic_id)
         if entity is None:
             self.diagnostics.identity_rejected += 1
+            self.diagnostics.identity_lookup_rejected += 1
             return None
         self.diagnostics.stage = "EVIDENCE"
         binding = _bound_entity(topic, entity, self.diagnostics)
@@ -317,10 +333,16 @@ class ExploreEvidenceResolver:
         if root == "GAME":
             if types != {"Q7889"} or parents or self._igdb_query is None:
                 self.diagnostics.game_policy_rejected += 1
+                self.diagnostics.game_type_rejected += 1
                 return None
             game_binding = _igdb_binding(claims)
-            if game_binding is None or self._game_lookups >= MAX_GAME_LOOKUPS:
+            if game_binding is None:
                 self.diagnostics.game_policy_rejected += 1
+                self.diagnostics.game_binding_rejected += 1
+                return None
+            if self._game_lookups >= MAX_GAME_LOOKUPS:
+                self.diagnostics.game_policy_rejected += 1
+                self.diagnostics.game_budget_rejected += 1
                 return None
             slug, expected_numeric_id = game_binding
             self._game_lookups += 1
@@ -330,14 +352,17 @@ class ExploreEvidenceResolver:
                     or type(rows[0]) is not dict
                     or rows[0].get("url") != f"https://www.igdb.com/games/{slug}"):
                 self.diagnostics.game_policy_rejected += 1
+                self.diagnostics.game_response_rejected += 1
                 return None
             if (expected_numeric_id is not None
                     and rows[0].get("id") != expected_numeric_id):
                 self.diagnostics.game_policy_rejected += 1
+                self.diagnostics.game_response_rejected += 1
                 return None
             game = game_evidence(topic, rows, expected_id=rows[0].get("id"))
             if game is None:
                 self.diagnostics.game_policy_rejected += 1
+                self.diagnostics.game_metadata_rejected += 1
                 return None
             proof.update({
                 "slug": slug, "qualified_game_id": expected_numeric_id,
@@ -349,16 +374,27 @@ class ExploreEvidenceResolver:
             )
         if root == "ENTERTAINMENT" and (types | parents | genres) & _ADULT_WORK:
             self.diagnostics.category_rejected += 1
+            self.diagnostics.category_content_rejected += 1
             return None
         if classification.reason == "NEEDS_INDUSTRY_EVIDENCE":
             specialist = _specialist_pair(claims, types, parents, genres, proposal)
             if specialist is None:
                 self.diagnostics.category_rejected += 1
+                self.diagnostics.category_industry_rejected += 1
                 return None
             pair, industries = specialist
             proof["industries"] = industries
+        elif classification.reason == "NEEDS_PORTAL_EVIDENCE":
+            # Only a concrete directly typed web portal, not any website.
+            if (types != {"Q186165"} or parents or genres
+                    or any(row.get("qualifiers") for row in claims["P31"]
+                           if row["rank"] != "deprecated")):
+                self.diagnostics.category_rejected += 1
+                self.diagnostics.category_portal_rejected += 1
+                return None
+            pair = proposal
         else:
-            pair = _pair(qid, types, parents, genres, proposal)
+            pair = _pair(qid, types, parents, genres, proposal, self.diagnostics)
         if pair is None:
             self.diagnostics.category_rejected += 1
             return None

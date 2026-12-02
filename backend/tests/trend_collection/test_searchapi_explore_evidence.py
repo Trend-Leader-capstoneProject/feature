@@ -257,3 +257,72 @@ def test_numeric_game_id_qualifier_is_rechecked():
     claim["qualifiers"]["P9043"] = [external("P9043", "124")["mainsnak"]]
     adapter, _ = resolver("GAME", data, Mock(return_value=[game()]))
     assert adapter.resolve(topic, "GAME") is None
+
+
+@pytest.mark.parametrize("root,title,kind,classes,child", [
+    ("FOOD", "Sundubu-jjigae", "Dish",
+     ["Q41415", "Q2095", "Q11559422", "Q1062483"], "한식"),
+    ("FOOD", "Fixture Soup", "Dish", ["Q41415", "Q2095"], "기타"),
+    ("FASHION", "Fixture Boot", "Shoe", ["Q161928"], "신발"),
+    ("FASHION", "Fixture Coat", "Garment", ["Q4388799"], "의류"),
+])
+def test_known_direct_class_expansion(root, title, kind, classes, child):
+    topic = Topic("/m/example", title, kind, "rising", 1, 20)
+    data = entity(
+        topic.title, "Q123", "P646", topic.topic_id,
+        P279=[item_claim("P279", value) for value in classes],
+    )
+    good, client = resolver(root, data)
+    assert good.resolve(topic, root).child == child
+    client.find_topic.assert_called_once_with(topic.topic_id)
+    for extra in ("Q123456789", "Q5"):
+        data["claims"]["P279"] = [
+            item_claim("P279", value) for value in [*classes, extra]
+        ]
+        bad, _ = resolver(root, data)
+        assert bad.resolve(topic, root) is None
+
+
+def test_portal_recovery_requires_direct_unqualified_specific_type():
+    topic = Topic("/m/example", "Fixture Portal", "Web site", "top", 1, 100)
+    data = entity(
+        topic.title, "Q123", "P646", topic.topic_id,
+        P31=[item_claim("P31", "Q186165")],
+    )
+    good, _ = resolver("IT_DIGITAL", data)
+    assert good.resolve(topic, "IT_DIGITAL").child == "플랫폼·서비스"
+    for classes in ([], ["Q35127"], ["Q186165", "Q5"],
+                    ["Q186165", "Q123456"]):
+        data["claims"]["P31"] = [
+            item_claim("P31", value) for value in classes
+        ]
+        bad, _ = resolver("IT_DIGITAL", data)
+        assert bad.resolve(topic, "IT_DIGITAL") is None
+    qualified = item_claim("P31", "Q186165")
+    qualified["qualifiers"] = {"P582": []}
+    data["claims"]["P31"] = [qualified]
+    bad, _ = resolver("IT_DIGITAL", data)
+    assert bad.resolve(topic, "IT_DIGITAL") is None
+
+
+def test_diagnostic_breakdowns_for_mapping_and_game_binding():
+    topic = Topic("/m/example", "Fixture Coat", "Garment", "rising", 1, 20)
+    data = entity(
+        topic.title, "Q123", "P646", topic.topic_id,
+        P279=[item_claim("P279", "Q123456789")],
+    )
+    adapter, _ = resolver("FASHION", data)
+    assert adapter.resolve(topic, "FASHION") is None
+    assert adapter.diagnostics.category_rejected == 1
+    assert adapter.diagnostics.category_mapping_unknown == 1
+    game_topic = Topic("/m/game", "Fixture Quest", "Video game", "top", 1, 100)
+    game_data = entity(
+        game_topic.title, "Q123", "P646", game_topic.topic_id,
+        P31=[item_claim("P31", "Q7889")],
+    )
+    igdb = Mock()
+    adapter, _ = resolver("GAME", game_data, igdb)
+    assert adapter.resolve(game_topic, "GAME") is None
+    assert adapter.diagnostics.game_policy_rejected == 1
+    assert adapter.diagnostics.game_binding_rejected == 1
+    igdb.assert_not_called()

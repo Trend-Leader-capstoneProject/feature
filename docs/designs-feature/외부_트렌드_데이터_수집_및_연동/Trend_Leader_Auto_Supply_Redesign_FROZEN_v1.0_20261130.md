@@ -60,3 +60,17 @@ SearchApi 공식 계약 https://www.searchapi.io/docs/google-trends, https://www
 - EXP-R06: 기존 SearchApi 1/root/role, 6/cycle, 4 cycle/24회 선예약, Wikidata/IGDB 시도 상한, timeout, 12h/48h 유지. 기존 운영 만료·ordinal·cooldown 보존.
 
 적격 조건·진단 보완은 집중 테스트 및 CI 후 운영 변경을 별도 승인한다. 실제 공급량 목표 30건 달성 보장 아님. 적격 부족 시 filler 금지. 현재 WSL Timer 중지 유지.
+
+
+## 2026-12-02 공급 실효성 개정 — EXP-R07~10/12 (사용자 일괄 승인)
+
+A/B 최초 실증 7/30, GAME/FOOD 0. 11/30 기존 표본 268 root-unique 중 초기 분류 제안54/미등록146. 독립 검증 및 운영 경계는 유지하고 다음 범위만 개정한다. 실제 적격률 개선 보장 아님.
+
+- EXP-R07: FOOD 직접 P31/P279 근거에 soup Q41415, seafood dish Q11559422, jjigae Q1062483(FOOD/기타), FASHION footwear Q161928 및 outerwear Q4388799 보완. 기존 정확한 한식 이름+독립 음식 근거 규칙 보존. 모든 직접 유형 허용 및 단일 pair 요구 유지; 알 수 없는 클래스, 충돌, 사람 차단. 실시간 그래프 탐색 없음. 공개 근거 https://www.wikidata.org/wiki/Q909649 /Q190868 /Q152574 /Q161928 /Q4388799 /Q41415 /Q11559422 /Q1062483. 과거 실측 제목의 정적 근거이며 운영 재검증 결과 아님.
+- EXP-R08: GAME provider video game series는 개별 게임 계약과 불일치하여 근거 시도 전 제외. 기존 개별 게임 P31/외부 ID/IGDB 등급·메타데이터 게이트 유지. Collector/Writer 공통 그룹별 검증 순서; 최종 선택은 기존 provider position 및 Rising 우선.
+- EXP-R09: IT의 web site/website/web portal 유형은 독립 직접 P31이 정확히 web portal Q186165이고 추가 parent/genre/qualifier 없음, 유일 ID와 이름 일치인 경우에만 플랫폼·서비스 허용. 근거 https://www.wikidata.org/wiki/Q186165. 일반 website, 모호 Topic, 회사·인물·다분야 일괄 허용 없음. Naver/Logitech/Steam/Olive Young의 실제 통과를 보장하지 않음.
+- EXP-R10: Rising과 Top 그룹 각각 구체 후보 추정 우선, 전문 기업·포털 다음, 알려진 넓은 개념 및 제목=유형 마지막. 고정 우선순위는 검증 기회 배분 힌트이며 정보 가치/개체 적격성 증명 아님. 기존 적격 일반 개념은 삭제하거나 일괄 차단하지 않음. 최종 관측 순위/점수 혼합 금지, Writer 독립 검증 유지.
+- EXP-R12: 기존 분류/개체 식별/분류 근거/게임 정책 집계 유지하며 고정 세부 정수 카운터 및 상위 합계 일치 검사 추가. Runner stderr/4096-byte 제한 유지, 비밀·원문·예외 원문 금지, stdout/state/Journal/DB 계약 불변. 새 Scheduler/Runner를 동일 보호 Backend로 적용하기 전 구 진단 schema pin Helper 호환 검토.
+- EXP-R11 병행 설계(운영·호출 미승인): 현재 fixed cat/q 및 source_url(root), 기존 refresh exact URL 일치 계약 때문에 세부 cat을 단순 교체하지 않는다. 별도 비게시 표본에서 분야별 관련성/구체성/분류 통과율/중복 비교 후 동일 Collector/Writer 탐색 binding, 관측 URL 및 동일 ID refresh 출처 불일치 정책, 순환·TTL·예산·권한 검토. 신규 URL UPDATE나 source_key 변경은 승인 전 금지. 기존 카테고리 https://www.searchapi.io/docs/parameters/google-trends/categories. 추가 유료 조회 및 운영 변경 없음.
+
+기존 EXP-R04/R06, 4 Cycle/24회 선예약, 역할당8/Rising6/IGDB5, 6 requests/Cycle, 12h/48h, 승인 만료, DB/API/Journal 및 기존 source identity 유지. 코드/합성 시험 변경 승인과 실제 운영 적용 승인 구분.

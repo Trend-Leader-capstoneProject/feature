@@ -72,6 +72,14 @@ _SPECIALIST_TYPES = {
     "cosmetics retailer": ("BEAUTY", "기타"),
     "retail company": ("BEAUTY", "기타"),
 }
+# R09: provider site types are hints; only independently proven portals pass.
+_PORTAL_TYPES = frozenset({"web site", "website", "web portal"})
+# R10: conservative priority hints, not a publication or specificity proof.
+_BROAD_TOPICS = frozenset({
+    "artificial intelligence", "computer memory", "semiconductor",
+    "hard disk drive", "winter coat", "perfume", "cosmetics", "shoes",
+    "clothing", "garment", "shoe", "beverage", "dairy product",
+})
 _GENERIC_WORK = frozenset({
     "album", "song", "anime", "webtoon", "animated series",
     "anime television series", "tv program", "television program",
@@ -91,7 +99,7 @@ _EXACT = {
 _GENERIC = frozenset({
     "food", "game", "software", "download", "film", "video", "meaning",
     "price", "address", "recipe", "restaurant", "man", "woman", "person",
-    "computer file", "fan",
+    "computer file", "fan", "web site", "website", "web portal",
 })
 
 
@@ -247,7 +255,9 @@ def classify_topic(topic: Topic, *, root: str) -> ClassificationProposal:
         root == "ENTERTAINMENT" and title in _GENERIC_WORK
     ):
         return ClassificationProposal(None, "GENERIC_TOPIC")
-    if re.fullmatch(r"\d{4} film", kind):
+    if kind in _PORTAL_TYPES:
+        category = ("IT_DIGITAL", "플랫폼·서비스")
+    elif re.fullmatch(r"\d{4} film", kind):
         category = ("ENTERTAINMENT", "영화")
     else:
         category = _EXACT.get(
@@ -258,12 +268,35 @@ def classify_topic(topic: Topic, *, root: str) -> ClassificationProposal:
     if category[0] != root:
         return ClassificationProposal(None, "CATEGORY_CONFLICT")
     if root == "GAME":
+        if kind == "video game series":
+            return ClassificationProposal(None, "GAME_SERIES_EXCLUDED")
         reason = "NEEDS_GAME_EVIDENCE"
+    elif kind in _PORTAL_TYPES:
+        reason = "NEEDS_PORTAL_EVIDENCE"
     elif kind in _SPECIALIST_TYPES:
         reason = "NEEDS_INDUSTRY_EVIDENCE"
     else:
         reason = "TYPE_PROPOSAL"
     return ClassificationProposal(category, reason)
+
+
+def _evidence_priority(topic: Topic) -> tuple[int, int]:
+    title, kind = _key(topic.title), _key(topic.kind)
+    if title in _BROAD_TOPICS or title == kind:
+        tier = 2
+    elif kind in _SPECIALIST_TYPES or kind in _PORTAL_TYPES:
+        tier = 1
+    else:
+        tier = 0
+    return tier, topic.position
+
+
+def evidence_order(report: ExploreReport) -> tuple[Topic, ...]:
+    """Prioritize reviewable subjects within each signal group only."""
+    return tuple(
+        sorted(report.rising, key=_evidence_priority)
+        + sorted(report.top, key=_evidence_priority)
+    )
 
 
 def select_for_review(
@@ -286,7 +319,7 @@ def select_for_review(
                     or topic.topic_id not in independently_eligible_ids):
                 continue
             proposal = classify_topic(topic, root=report.root)
-            if proposal.reason in {"GENERIC_TOPIC", "CATEGORY_CONFLICT"}:
+            if proposal.category is None:
                 continue
             selected.append(topic)
             seen.add(topic.topic_id)

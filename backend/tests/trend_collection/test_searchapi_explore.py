@@ -7,6 +7,7 @@ from app.trend_collection.searchapi_explore import (
     GROUPS,
     ExploreError,
     classify_topic,
+    evidence_order,
     parameters,
     parse_related_topics,
     select_for_review,
@@ -145,3 +146,48 @@ def test_documented_optional_position_and_values_alias():
     item["values"] = item.pop("value")
     report = parse_related_topics(payload(top=[item]), root="IT_DIGITAL")
     assert report.top[0].position == 1
+
+
+def test_series_is_not_an_individual_game():
+    report = parse_related_topics(
+        payload("GAME", top=[row("series", "Fixture Series", "Video game series")]),
+        root="GAME",
+    )
+    decision = classify_topic(report.top[0], root="GAME")
+    assert decision.category is None
+    assert decision.reason == "GAME_SERIES_EXCLUDED"
+    assert not select_for_review(
+        report, independently_eligible_ids=frozenset({"/m/series"}),
+    )
+
+
+def test_review_priority_preserves_group_and_display_rank():
+    report = parse_related_topics(payload(
+        rising=[
+            row("broad", "Semiconductor", "Topic", 100, rising=True),
+            row("firm", "Fixture Firm", "Software company", 100,
+                rising=True, position=2),
+            row("phone", "Fixture Phone", "Smartphone", 100,
+                rising=True, position=3),
+        ],
+        top=[row("top", "Fixture Tablet", "Computer")],
+    ), root="IT_DIGITAL")
+    assert [t.topic_id for t in evidence_order(report)] == [
+        "/m/phone", "/m/firm", "/m/broad", "/m/top",
+    ]
+    ids = frozenset(t.topic_id for t in report.rising + report.top)
+    assert select_for_review(report, independently_eligible_ids=ids) == (
+        report.rising + report.top
+    )
+
+
+@pytest.mark.parametrize("kind", ["Web site", "Website", "Web portal"])
+def test_site_type_is_only_a_portal_proposal(kind):
+    report = parse_related_topics(
+        payload(top=[row("portal", "Fixture Portal", kind)]), root="IT_DIGITAL",
+    )
+    decision = classify_topic(report.top[0], root="IT_DIGITAL")
+    assert decision.reason == "NEEDS_PORTAL_EVIDENCE"
+    assert decision.category == ("IT_DIGITAL", "플랫폼·서비스")
+    assert classify_topic(report.top[0], root="BEAUTY").category is None
+    assert not select_for_review(report, independently_eligible_ids=frozenset())
