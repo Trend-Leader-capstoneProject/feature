@@ -173,7 +173,7 @@ def test_review_priority_preserves_group_and_display_rank():
         top=[row("top", "Fixture Tablet", "Computer")],
     ), root="IT_DIGITAL")
     assert [t.topic_id for t in evidence_order(report)] == [
-        "/m/phone", "/m/firm", "/m/broad", "/m/top",
+        "/m/firm", "/m/phone", "/m/broad", "/m/top",
     ]
     ids = frozenset(t.topic_id for t in report.rising + report.top)
     assert select_for_review(report, independently_eligible_ids=ids) == (
@@ -191,3 +191,37 @@ def test_site_type_is_only_a_portal_proposal(kind):
     assert decision.category == ("IT_DIGITAL", "플랫폼·서비스")
     assert classify_topic(report.top[0], root="BEAUTY").category is None
     assert not select_for_review(report, independently_eligible_ids=frozenset())
+
+
+def test_r15_selection_membership_uses_priority_but_keeps_provider_rank():
+    rising = [
+        row("broad", "Semiconductor", "Topic", rising=True, position=1),
+        *[
+            row(f"phone{i}", f"Fixture Phone {i}", "Smartphone",
+                rising=True, position=i + 1)
+            for i in range(1, 5)
+        ],
+        row("firm", "Fixture Firm", "Software company",
+            rising=True, position=6),
+    ]
+    top = [row("topfirm", "Fixture Top Firm", "Software company")]
+    report = parse_related_topics(
+        payload(top=top, rising=rising), root="IT_DIGITAL",
+    )
+    selected = select_for_review(
+        report, independently_eligible_ids=frozenset(
+            item.topic_id for item in report.rising + report.top
+        ),
+    )
+    assert selected == report.rising[1:]
+    assert [item.position for item in selected] == [2, 3, 4, 5, 6]
+
+
+def test_r15_broad_fallback_and_no_unverified_promotion():
+    report = parse_related_topics(payload(
+        rising=[row("broad", "Semiconductor", "Topic", rising=True)],
+        top=[row("firm", "Fixture Firm", "Software company")],
+    ), root="IT_DIGITAL")
+    assert select_for_review(
+        report, independently_eligible_ids=frozenset({"/m/broad"}),
+    ) == report.rising

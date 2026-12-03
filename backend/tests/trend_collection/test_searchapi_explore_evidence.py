@@ -67,6 +67,8 @@ def test_reverse_id_uses_two_bounded_requests_and_no_title_lookup():
     first, second = client._request.call_args_list
     assert parse_qs(first.args[0])["srsearch"] == ["haswbstatement:P2671=/g/test"]
     assert parse_qs(second.args[0])["ids"] == ["Q42"]
+    assert parse_qs(second.args[0])["props"] == ["labels|aliases|claims"]
+    assert "sitefilter" not in parse_qs(second.args[0])
     with pytest.raises(SupplyBlocked, match="WIKIDATA_REQUEST_BUDGET"):
         client.find_topic("/m/test")
     assert client._request.call_count == 2
@@ -274,7 +276,12 @@ def test_known_direct_class_expansion(root, title, kind, classes, child):
     )
     good, client = resolver(root, data)
     assert good.resolve(topic, root).child == child
-    client.find_topic.assert_called_once_with(topic.topic_id)
+    if root == "FOOD":
+        client.find_topic.assert_called_once_with(
+            topic.topic_id, include_food_sitelinks=True,
+        )
+    else:
+        client.find_topic.assert_called_once_with(topic.topic_id)
     for extra in ("Q123456789", "Q5"):
         data["claims"]["P279"] = [
             item_claim("P279", value) for value in [*classes, extra]
@@ -326,3 +333,105 @@ def test_diagnostic_breakdowns_for_mapping_and_game_binding():
     assert adapter.diagnostics.game_policy_rejected == 1
     assert adapter.diagnostics.game_binding_rejected == 1
     igdb.assert_not_called()
+
+
+def test_r14_food_detail_uses_same_two_requests():
+    client = ExploreWikidataClient("fixture@example.com")
+    client._request = Mock(side_effect=[
+        {"query": {
+            "searchinfo": {"totalhits": 1},
+            "search": [{"ns": 0, "title": "Q42"}],
+        }},
+        {"entities": {"Q42": {"id": "Q42", "type": "item"}}},
+    ])
+    assert client.find_topic("/m/food", include_food_sitelinks=True)["id"] == "Q42"
+    first, second = client._request.call_args_list
+    assert parse_qs(first.args[0])["srsearch"] == ["haswbstatement:P646=/m/food"]
+    params = parse_qs(second.args[0])
+    assert params["props"] == ["labels|aliases|claims|sitelinks"]
+    assert params["sitefilter"] == ["kowiki|enwiki"]
+    assert params["maxlag"] == ["5"]
+    with pytest.raises(SupplyBlocked, match="WIKIDATA_REQUEST_BUDGET"):
+        client.find_topic("/m/other", include_food_sitelinks=True)
+    assert client._request.call_count == 2
+
+
+def r14_food_fixture():
+    topic = Topic("/m/fixture", "Fixture-kimchi", "Food", "rising", 1, 20)
+    data = entity(
+        "fixturekimchi", "Q123", "P646", topic.topic_id,
+        P279=[item_claim("P279", "Q141898")],
+    )
+    data["sitelinks"] = {
+        "enwiki": {"site": "enwiki", "title": topic.title},
+    }
+    return topic, data
+
+
+def test_r14_food_sitelink_and_direct_parent_proof():
+    topic, data = r14_food_fixture()
+    good, client = resolver("FOOD", data)
+    matched = good.resolve(topic, "FOOD")
+    assert matched.child == "기타"
+    assert matched.entity_key == "wikidata:Q123"
+    client.find_topic.assert_called_once_with(
+        topic.topic_id, include_food_sitelinks=True,
+    )
+    data["labels"]["en"]["value"] = topic.title
+    legacy_name, _ = resolver("FOOD", data)
+    assert legacy_name.resolve(topic, "FOOD").digest != matched.digest
+
+
+@pytest.mark.parametrize("case", [
+    "missing", "wrong_site", "wrong_title", "malformed", "foreign_site",
+    "wrong_id", "qualified_id", "unknown_class", "human", "cross_root",
+    "qualified_parent", "instance_only", "class_itself",
+])
+def test_r14_food_sitelink_and_direct_parent_fail_closed(case):
+    topic, data = r14_food_fixture()
+    claims = data["claims"]
+    if case == "missing":
+        del data["sitelinks"]
+    elif case == "wrong_site":
+        data["sitelinks"]["enwiki"]["site"] = "kowiki"
+    elif case == "wrong_title":
+        data["sitelinks"]["enwiki"]["title"] = "Fixture kimchi"
+    elif case == "malformed":
+        data["sitelinks"] = [topic.title]
+    elif case == "foreign_site":
+        data["sitelinks"] = {
+            "dewiki": {"site": "dewiki", "title": topic.title},
+        }
+    elif case == "wrong_id":
+        claims["P646"] = [external("P646", "/m/other")]
+    elif case == "qualified_id":
+        claims["P646"][0]["qualifiers"] = {"P582": []}
+    elif case == "unknown_class":
+        claims["P279"].append(item_claim("P279", "Q123456789"))
+    elif case == "human":
+        claims["P31"] = [item_claim("P31", "Q5")]
+    elif case == "cross_root":
+        claims["P279"].append(item_claim("P279", "Q11460"))
+    elif case == "qualified_parent":
+        claims["P279"][0]["qualifiers"] = {"P582": []}
+    elif case == "instance_only":
+        claims["P31"] = [item_claim("P31", "Q141898")]
+        del claims["P279"]
+    elif case == "class_itself":
+        data["id"] = "Q141898"
+    bad, _ = resolver("FOOD", data)
+    assert bad.resolve(topic, "FOOD") is None
+
+
+def test_r14_sitelinks_never_expand_other_roots():
+    topic = Topic("/m/fixture", "Fixture Coat", "Garment", "top", 1, 100)
+    data = entity(
+        "Another name", "Q123", "P646", topic.topic_id,
+        P279=[item_claim("P279", "Q11460")],
+    )
+    data["sitelinks"] = {
+        "enwiki": {"site": "enwiki", "title": topic.title},
+    }
+    bad, client = resolver("FASHION", data)
+    assert bad.resolve(topic, "FASHION") is None
+    client.find_topic.assert_called_once_with(topic.topic_id)

@@ -190,3 +190,45 @@ def test_game_series_does_not_consume_evidence_budget():
     resolve.assert_called_once()
     assert resolve.call_args.args[0].topic_id == "/m/game"
     assert adapter.diagnostics.classification_game_series == 1
+
+
+def test_r15_collector_writer_priority_keeps_caps_and_fresh_rank():
+    data = response(range(2, 8))
+    data["related_topics"]["rising"].insert(0, {
+        "id": "/m/broad", "title": "Semiconductor", "type": "Topic",
+        "position": 1, "value": "+100%", "extracted_value": 100,
+    })
+    firm = data["related_topics"]["rising"][-1]
+    firm.update({"id": "/m/firm", "title": "Fixture Firm",
+                 "type": "Software company"})
+
+    def resolve(topic, root):
+        if topic.kind == "Software company":
+            return SubjectEvidence(
+                topic.topic_id, topic.title, topic.kind, root, "기타",
+                "wikidata:Q123", "b" * 64,
+            )
+        return evidence(topic, root)
+
+    collect_resolve = Mock(side_effect=resolve)
+    collector = ExploreReviewAdapter(
+        "IT_DIGITAL", fetch=lambda: data, resolve=collect_resolve,
+    )
+    preview = collector.collect(NOW)
+    assert collect_resolve.call_args_list[0].args[0].topic_id == "/m/firm"
+    assert collect_resolve.call_count == 5
+    assert [item.topic.topic_id for item in preview.items] == [
+        "/m/2", "/m/3", "/m/4", "/m/5", "/m/firm",
+    ]
+    firm["position"] = 1
+    firm["value"] = "+200%"
+    firm["extracted_value"] = 200
+    writer_resolve = Mock(side_effect=resolve)
+    writer = ExploreReviewAdapter(
+        "IT_DIGITAL", fetch=lambda: data, resolve=writer_resolve,
+    )
+    fresh = writer.verify(preview, NOW + timedelta(minutes=1))
+    assert writer_resolve.call_count == 5
+    assert fresh.items[0].topic.topic_id == "/m/firm"
+    assert fresh.items[0].topic.score == 200
+    assert len(fresh.items) == 5

@@ -14,6 +14,7 @@ from app.trend_collection.searchapi_explore_adapter import (
 )
 from app.trend_collection.searchapi_explore_diagnostics import ExploreDiagnostics
 from app.trend_collection.supply_adapter import SupplyBlocked
+from app.trend_collection.wikidata_client import valid_title
 from app.trend_collection.wikidata_resolver import _category, _facts
 
 MAX_GAME_LOOKUPS = 5
@@ -194,7 +195,28 @@ def _name_matches(entity, title):
     return any(_key(name) == _key(title) for name in names)
 
 
-def _bound_entity(topic, entity, diagnostics=None):
+def _food_sitelink_match(entity, title):
+    # Only the already-bound item's own ko/en sitelinks may support its name.
+    links = entity.get("sitelinks", {})
+    if links == []:
+        links = {}
+    if type(links) is not dict or set(links) - {"kowiki", "enwiki"}:
+        return None
+    matches = []
+    for site in ("kowiki", "enwiki"):
+        if site not in links:
+            continue
+        link = links[site]
+        if (type(link) is not dict or link.get("site") != site
+                or not valid_title(link.get("title"))
+                or not link["title"].isprintable()):
+            return None
+        if _key(link["title"]) == _key(title):
+            matches.append({"site": site, "title": link["title"]})
+    return matches[0] if matches else None
+
+
+def _bound_entity(topic, entity, diagnostics=None, *, food_sitelinks=False):
     diagnostics = diagnostics or ExploreDiagnostics()
     if type(entity) is not dict or entity.get("type") != "item":
         diagnostics.identity_rejected += 1
@@ -215,10 +237,14 @@ def _bound_entity(topic, entity, diagnostics=None):
         diagnostics.identity_rejected += 1
         diagnostics.identity_id_mismatch += 1
         return None
+    name_proof = None
     if not _name_matches(entity, topic.title):
-        diagnostics.identity_rejected += 1
-        diagnostics.identity_name_mismatch += 1
-        return None
+        if food_sitelinks:
+            name_proof = _food_sitelink_match(entity, topic.title)
+        if name_proof is None:
+            diagnostics.identity_rejected += 1
+            diagnostics.identity_name_mismatch += 1
+            return None
     types, unknown_t = _facts(claims, "P31")
     parents, unknown_p = _facts(claims, "P279")
     genres, unknown_g = _facts(claims, "P136")
@@ -226,7 +252,7 @@ def _bound_entity(topic, entity, diagnostics=None):
         diagnostics.category_rejected += 1
         diagnostics.category_claim_rejected += 1
         return None
-    return qid, claims, types, parents, genres
+    return qid, claims, types, parents, genres, name_proof
 
 
 def _pair(qid, types, parents, genres, proposal, diagnostics):
@@ -244,10 +270,15 @@ def _pair(qid, types, parents, genres, proposal, diagnostics):
             # Require a direct known class. Unknown other classes are not
             # silently treated as approved, and cross-root anchors conflict.
             classes = types | parents
-            if not classes or not classes <= _CLASSES.keys():
+            mapping = _CLASSES
+            # R14: direct subclass of kimchi, not P31 or a class itself.
+            if (proposal[0] == "FOOD" and "Q141898" in parents
+                    and "Q141898" not in types and qid != "Q141898"):
+                mapping = _CLASSES | {"Q141898": ("FOOD", "기타")}
+            if not classes or not classes <= mapping.keys():
                 diagnostics.category_mapping_unknown += 1
                 return None
-            pairs = {_CLASSES[value] for value in classes}
+            pairs = {mapping[value] for value in classes}
             if len(pairs) != 1:
                 diagnostics.category_mapping_conflict += 1
                 return None
@@ -315,21 +346,37 @@ class ExploreEvidenceResolver:
             raise SupplyBlocked("EXPLORE_EVIDENCE_BUDGET")
         self._attempts += 1
         self.diagnostics.stage = "WIKIDATA"
-        entity = self._wikidata_factory().find_topic(topic.topic_id)
+        client = self._wikidata_factory()
+        entity = (
+            client.find_topic(topic.topic_id, include_food_sitelinks=True)
+            if root == "FOOD" else client.find_topic(topic.topic_id)
+        )
         if entity is None:
             self.diagnostics.identity_rejected += 1
             self.diagnostics.identity_lookup_rejected += 1
             return None
         self.diagnostics.stage = "EVIDENCE"
-        binding = _bound_entity(topic, entity, self.diagnostics)
+        binding = _bound_entity(
+            topic, entity, self.diagnostics, food_sitelinks=root == "FOOD",
+        )
         if binding is None:
             return None
-        qid, claims, types, parents, genres = binding
+        qid, claims, types, parents, genres, name_proof = binding
+        # New direct-parent rule must not rely on conditional claims.
+        if root == "FOOD" and "Q141898" in parents and any(
+            row.get("qualifiers", {}) != {} for row in claims["P279"]
+            if row["rank"] != "deprecated"
+        ):
+            self.diagnostics.category_rejected += 1
+            self.diagnostics.category_claim_rejected += 1
+            return None
         proof = {
             "topic_id": topic.topic_id, "qid": qid,
             "types": sorted(types), "parents": sorted(parents),
             "genres": sorted(genres),
         }
+        if name_proof is not None:
+            proof["name_sitelink"] = name_proof
         if root == "GAME":
             if types != {"Q7889"} or parents or self._igdb_query is None:
                 self.diagnostics.game_policy_rejected += 1

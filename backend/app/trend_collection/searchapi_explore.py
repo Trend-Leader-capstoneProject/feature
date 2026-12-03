@@ -74,11 +74,20 @@ _SPECIALIST_TYPES = {
 }
 # R09: provider site types are hints; only independently proven portals pass.
 _PORTAL_TYPES = frozenset({"web site", "website", "web portal"})
-# R10: conservative priority hints, not a publication or specificity proof.
+# R10/R15: conservative priority hints, not a specificity or popularity score.
 _BROAD_TOPICS = frozenset({
     "artificial intelligence", "computer memory", "semiconductor",
     "hard disk drive", "winter coat", "perfume", "cosmetics", "shoes",
     "clothing", "garment", "shoe", "beverage", "dairy product",
+    "jacket", "coat", "trousers", "boot", "shawl", "down jacket",
+    "leather jacket", "underpants", "coffee", "cheese", "meat", "bread",
+    "chicken egg", "instant noodles",
+})
+_INDIVIDUAL_TYPES = frozenset({
+    "video game", "online game", "mobile game", "south korean tv series",
+    "television series", "tv show", "tv program", "television program",
+    "film", "album", "song", "animated series", "anime television series",
+    "webtoon",
 })
 _GENERIC_WORK = frozenset({
     "album", "song", "anime", "webtoon", "animated series",
@@ -284,10 +293,13 @@ def _evidence_priority(topic: Topic) -> tuple[int, int]:
     title, kind = _key(topic.title), _key(topic.kind)
     if title in _BROAD_TOPICS or title == kind:
         tier = 2
-    elif kind in _SPECIALIST_TYPES or kind in _PORTAL_TYPES:
-        tier = 1
-    else:
+    elif (
+        kind in _SPECIALIST_TYPES or kind in _PORTAL_TYPES
+        or kind in _INDIVIDUAL_TYPES or re.fullmatch(r"\d{4} film", kind)
+    ):
         tier = 0
+    else:
+        tier = 1
     return tier, topic.position
 
 
@@ -302,16 +314,16 @@ def evidence_order(report: ExploreReport) -> tuple[Topic, ...]:
 def select_for_review(
     report: ExploreReport, *, independently_eligible_ids: frozenset[str],
 ) -> tuple[Topic, ...]:
-    """Rising first, Top fills unused slots; total <=5. IDs are not authorization.
+    """Select by group and review priority; return original group/rank order.
 
-    The future independent Writer must revalidate evidence and identity.
-    Unknown/ambiguous classifications may be resolved in that separate layer.
+    The independent Writer must revalidate evidence and identity.
+    IDs are not authorization, and priority is not a provider ranking.
     """
     selected: list[Topic] = []
     seen: set[str] = set()
     for group, limit in ((report.rising, MAX_SELECTED), (report.top, MAX_TOP)):
         count = 0
-        for topic in sorted(group, key=lambda item: item.position):
+        for topic in sorted(group, key=_evidence_priority):
             if len(selected) == MAX_SELECTED or count == limit:
                 break
             if (topic.topic_id in seen
@@ -324,4 +336,8 @@ def select_for_review(
             selected.append(topic)
             seen.add(topic.topic_id)
             count += 1
-    return tuple(selected)
+    # Membership uses the same priority as evidence attempts; presentation
+    # remains Rising then Top, with unmodified provider positions and scores.
+    return tuple(sorted(selected, key=lambda item: (
+        item.group != "rising", item.position,
+    )))

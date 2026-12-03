@@ -163,7 +163,11 @@ class ExploreWikidataClient(WikidataClient):
     def get_entity(self, title: str) -> dict:
         raise SupplyBlocked("WIKIDATA_EXPLORE_MODE_REQUIRED")
 
-    def find_topic(self, topic_id: str) -> dict | None:
+    def find_topic(
+        self, topic_id: str, *, include_food_sitelinks: bool = False,
+    ) -> dict | None:
+        if type(include_food_sitelinks) is not bool:
+            raise SupplyBlocked("WIKIDATA_EXPLORE_MODE_INVALID")
         if type(topic_id) is not str or not re.fullmatch(
             r"/[mg]/[A-Za-z0-9_]{1,96}", topic_id,
         ):
@@ -194,11 +198,16 @@ class ExploreWikidataClient(WikidataClient):
                 or not re.fullmatch(r"Q[1-9][0-9]{0,19}", row["title"])):
             raise SupplyBlocked("WIKIDATA_SEARCH_RESPONSE_INVALID")
         qid = row["title"]
-        detail = self._request(urlencode({
+        detail_params = {
             "action": "wbgetentities", "ids": qid,
             "props": "labels|aliases|claims", "languages": "ko|en",
             "format": "json", "maxlag": 5,
-        }), require_success=True)
+        }
+        if include_food_sitelinks:
+            # R14: same detail request, only exact ko/en Wikipedia titles.
+            detail_params["props"] += "|sitelinks"
+            detail_params["sitefilter"] = "kowiki|enwiki"
+        detail = self._request(urlencode(detail_params), require_success=True)
         entities = detail.get("entities")
         if type(entities) is not dict or set(entities) != {qid}:
             raise SupplyBlocked("WIKIDATA_RESPONSE_INVALID")
