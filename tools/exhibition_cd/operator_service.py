@@ -24,7 +24,7 @@ from contract import Hold
 from docker_engine import DockerEngine
 from staging_contract import verify_equivalent
 
-LEGACY_IMAGE = "sha256:5da7315f22d32d049ac8c5bc26cd7f2134b72fe9a3ae9509fc5"
+LEGACY_IMAGE = "sha256:5da7315f22d32d049ac8c5bc26cd7f2134a6bf68e0e5914b72fe9a3ae9509fc5"
 
 
 def require(ok, code):
@@ -199,7 +199,7 @@ class OperatorService:
                 require(self.inspect(preflight.NAMES[role])["Id"] == new_ids[role],
                         "RECOVERY_ACTIVE_RELEASE")
             self.proof = evidence.build(self.deployment_id, self.baseline_raw,
-                                        self.release_raw, self.read_data("explore"), old)
+                                        self.release_raw, preservation.capture(), old)
         self.authorize(release, self.deployment_id, "rollback")
         evidence.write(self.deployment_id, "rollback", self.proof)
         return True

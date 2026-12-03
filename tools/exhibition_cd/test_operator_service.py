@@ -83,6 +83,11 @@ class ServiceTests(unittest.TestCase):
         self.engine = Mock()
         self.ops = service.OperatorService("5" * 32, self.base, self.release, self.engine)
 
+    def test_exact_legacy_image_identity(self):
+        self.assertEqual(service.LEGACY_IMAGE,
+                         "sha256:5da7315f22d32d049ac8c5bc26cd7f2134"
+                         "a6bf68e0e5914b72fe9a3ae9509fc5")
+
     def test_approval_rechecked_before_mutation(self):
         self.ops.approval = {"action": "apply"}
         with patch.object(self.ops, "authorize", side_effect=Hold("expired")):
