@@ -21,6 +21,12 @@ TABLES = {
 }
 ROW_LIMIT = 4096
 MAX_BYTES = 8 * 1024 * 1024
+SNAPSHOT_STAGES = {
+    "SNAPSHOT_ENV", "SNAPSHOT_DB_CONNECT", "SNAPSHOT_DB_IDENTITY",
+    "SNAPSHOT_TRANSACTION", "SNAPSHOT_DB_CLOCK", "SNAPSHOT_TABLE_READ",
+    "SNAPSHOT_TABLE_SERIALIZE", "SNAPSHOT_VISIBILITY_INPUT",
+    "SNAPSHOT_EXPLORE_COUNT", "SNAPSHOT_VISIBILITY", "SNAPSHOT_FINISH",
+}
 
 
 def require(ok, code):
@@ -57,6 +63,7 @@ import sys
 from pathlib import Path
 from sqlalchemy import text
 
+stage = "SNAPSHOT_ENV"
 try:
     env = dict(os.fsdecode(kv).split("=", 1) for kv in
                Path("/proc/1/environ").read_bytes().split(b"\0") if b"=" in kv)
@@ -64,23 +71,29 @@ try:
         raise ValueError()
     os.environ.clear()
     os.environ.update(env)
+    stage = "SNAPSHOT_DB_CONNECT"
     from app.db.session import engine
     result = {"tables": {}}
     with engine.connect() as conn:
+        stage = "SNAPSHOT_DB_IDENTITY"
         db, user = conn.execute(text("SELECT DATABASE(), CURRENT_USER()")).one()
         require(db == "trend_leader_exhibition" and user == "tl_exhibition_" + ROLE + "@%",
                 "DB_TARGET_MISMATCH")
+        stage = "SNAPSHOT_TRANSACTION"
         conn.rollback()
         conn.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         conn.exec_driver_sql("START TRANSACTION READ ONLY")
+        stage = "SNAPSHOT_DB_CLOCK"
         now = conn.exec_driver_sql("SELECT UTC_TIMESTAMP(6)").scalar_one()
         require(type(now) is datetime and now.tzinfo is None, "DB_CLOCK")
         for table, pk in TABLES.items():
+            stage = "SNAPSHOT_TABLE_READ"
             rows = conn.exec_driver_sql(
                 f"SELECT * FROM {table} ORDER BY {pk} LIMIT {ROW_LIMIT + 1}")
             columns = list(rows.keys())
             fetched = rows.fetchall()
             require(len(fetched) <= ROW_LIMIT, "SNAPSHOT_ROW_LIMIT")
+            stage = "SNAPSHOT_TABLE_SERIALIZE"
             def encode(value):
                 if isinstance(value, datetime):
                     return {"datetime": value.isoformat()}
@@ -90,14 +103,18 @@ try:
             require(len(data) <= MAX_BYTES, "SNAPSHOT_BYTE_LIMIT")
             result["tables"][table] = {"count": len(fetched),
                                         "digest": hashlib.sha256(data).hexdigest()}
+        stage = "SNAPSHOT_VISIBILITY_INPUT"
         trends = conn.exec_driver_sql(
             "SELECT trend_id, status, last_collected_at FROM trends").all()
         sources = conn.exec_driver_sql(
             "SELECT trend_id, platform, external_id, collected_at FROM trend_sources").all()
         # SQL collation semantics match the database namespace comparison.
-        result["explore_source_count"] = conn.exec_driver_sql(
+        stage = "SNAPSHOT_EXPLORE_COUNT"
+        result["explore_source_count"] = conn.execute(text(
             "SELECT COUNT(*) FROM trend_sources WHERE platform = 'ETC' "
-            "AND external_id LIKE 'searchapi-explore-topic:%'").scalar_one()
+            "AND external_id LIKE :pattern"),
+            {"pattern": "searchapi-explore-topic:%"}).scalar_one()
+        stage = "SNAPSHOT_VISIBILITY"
         # For a bounded window, check visibility on both sides. A TTL boundary
         # during checks is HOLD rather than falsely reporting lost data.
         for policy in ("legacy", "explore"):
@@ -107,10 +124,13 @@ try:
                                 explore=policy == "explore")
             require(before == after and len(before) <= 50, "VISIBILITY_UNSTABLE_OR_PAGED")
             result[policy] = before
+        stage = "SNAPSHOT_FINISH"
         conn.rollback()
     engine.dispose()
     print(json.dumps(result, sort_keys=True))
 except Exception:
+    # A fixed phase marker only; never echo raw SQL, parameters or errors.
+    print(stage)
     raise SystemExit(2)
 '''
 
@@ -128,7 +148,11 @@ def capture(role="reader"):
               + "\n" + PROBE)
     result = audit.run_fixed(["/usr/bin/docker", "--host", "unix:///var/run/docker.sock",
                               "exec", audit.NAMES[role], "python", "-B", "-c", source])
-    require(result.returncode == 0 and len(result.stdout) <= 16384, "DATA_SNAPSHOT_HOLD")
+    if result.returncode != 0:
+        marker = result.stdout.strip()
+        raise Hold(marker if result.returncode == 2 and marker in SNAPSHOT_STAGES
+                   else "DATA_SNAPSHOT_HOLD")
+    require(len(result.stdout) <= 16384, "DATA_SNAPSHOT_HOLD")
     raw = json.loads(result.stdout)
     require(type(raw) is dict and set(raw) == {"tables", "legacy", "explore", "explore_source_count"}
             and set(raw["tables"]) == set(TABLES), "DATA_SNAPSHOT_SHAPE")

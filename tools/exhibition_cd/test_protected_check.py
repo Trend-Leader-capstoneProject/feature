@@ -1,5 +1,10 @@
 import copy
+import contextlib
+import io
+import os
+import sys
 import unittest
+from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch, Mock
 
@@ -137,6 +142,88 @@ class DataTests(unittest.TestCase):
         response[1]["data"]["has_next"] = True
         with self.assertRaises(Hold):
             p.verify_page(response, [3, 1])
+
+    def execute_probe_fixture(self, fail_count=False):
+        """Execute the actual generated probe with synthetic DB/driver responses."""
+        now = datetime(2026, 12, 3, 2, 48)
+        conn = Mock()
+        engine = Mock()
+        engine.connect.return_value.__enter__ = Mock(return_value=conn)
+        engine.connect.return_value.__exit__ = Mock(return_value=False)
+
+        def raw(sql):
+            # Model a format-style DBAPI with an empty parameter mapping.
+            # A literal % in a raw statement must not reach this boundary.
+            sql % {}
+            result = Mock()
+            if sql == "SELECT UTC_TIMESTAMP(6)":
+                result.scalar_one.return_value = now
+            elif sql.startswith("SELECT * FROM "):
+                result.keys.return_value = ["synthetic_id", "collected_at"]
+                result.fetchall.return_value = [(1, now)]
+            elif sql.startswith("SELECT trend_id, status"):
+                result.all.return_value = [(1, "ACTIVE", now)]
+            elif sql.startswith("SELECT trend_id, platform"):
+                result.all.return_value = [(1, "ETC", "other", now)]
+            elif sql not in {"SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+                             "START TRANSACTION READ ONLY"}:
+                raise AssertionError("unexpected raw SQL")
+            return result
+
+        def execute(sql, parameters=None):
+            result = Mock()
+            if sql == "SELECT DATABASE(), CURRENT_USER()":
+                result.one.return_value = ("trend_leader_exhibition",
+                                           "tl_exhibition_reader@%")
+            else:
+                self.assertEqual(sql, "SELECT COUNT(*) FROM trend_sources WHERE platform = 'ETC' "
+                                 "AND external_id LIKE :pattern")
+                self.assertEqual(parameters, {"pattern": "searchapi-explore-topic:%"})
+                if fail_count:
+                    raise RuntimeError("synthetic secret must not leak")
+                result.scalar_one.return_value = 0
+            return result
+
+        conn.exec_driver_sql.side_effect = raw
+        conn.execute.side_effect = execute
+
+        def run(args):
+            stdout = io.StringIO()
+            modules = {"sqlalchemy": SimpleNamespace(text=lambda value: value),
+                       "app.db.session": SimpleNamespace(engine=engine)}
+            with patch.dict(sys.modules, modules), patch.dict(os.environ), \
+                 patch("pathlib.Path.read_bytes", return_value=b"JWT_SECRET_KEY=synthetic\x00"), \
+                 contextlib.redirect_stdout(stdout):
+                try:
+                    exec(compile(args[-1], "<snapshot-fixture>", "exec"), {})
+                except SystemExit as exc:
+                    return Mock(returncode=exc.code, stdout=stdout.getvalue())
+            return Mock(returncode=0, stdout=stdout.getvalue())
+
+        with patch.object(p.audit, "run_fixed", side_effect=run):
+            if fail_count:
+                with self.assertRaisesRegex(Hold, "^SNAPSHOT_EXPLORE_COUNT$"):
+                    p.capture()
+            else:
+                data = p.capture()
+                self.assertEqual(data["explore_source_count"], 0)
+                self.assertEqual(data["legacy"], [1])
+                self.assertEqual(set(data["tables"]), set(p.TABLES))
+                self.assertEqual(conn.rollback.call_count, 2)
+                engine.dispose.assert_called_once()
+        self.assertEqual(conn.execute.call_count, 2)
+
+    def test_generated_probe_uses_bound_like_parameter(self):
+        self.execute_probe_fixture()
+
+    def test_generated_probe_sanitizes_count_failure(self):
+        self.execute_probe_fixture(fail_count=True)
+
+    def test_unknown_probe_failure_never_exposes_stdout(self):
+        with patch.object(p.audit, "run_fixed",
+                          return_value=Mock(returncode=2, stdout="synthetic private value")):
+            with self.assertRaisesRegex(Hold, "^DATA_SNAPSHOT_HOLD$"):
+                p.capture()
 
     def test_probe_compiles_and_fails_closed(self):
         def runner(args):
