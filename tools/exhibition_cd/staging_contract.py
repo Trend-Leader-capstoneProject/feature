@@ -40,6 +40,11 @@ def verify_staged(old, new, release, stage_name):
             and state.get("StartedAt") == "0001-01-01T00:00:00Z"
             and type(new.get("RestartCount")) is int and new["RestartCount"] == 0,
             "STAGE_NOT_NEVER_STARTED")
+    return verify_equivalent(old, new, release)
+
+
+def verify_equivalent(old, new, release):
+    """Compare configuration independent of the container lifecycle state."""
     require(new["Image"] == release.image_id and new["Config"]["Image"] == release.image_id,
             "STAGE_IMAGE_MISMATCH")
     a, b = old["Config"], new["Config"]
