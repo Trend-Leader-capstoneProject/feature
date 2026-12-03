@@ -1,0 +1,33 @@
+name: Exhibition CD checks
+
+on:
+  pull_request:
+    branches: [dev, main]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'tools/exhibition_cd/**'
+      - '.github/workflows/exhibition-cd-check.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: exhibition-cd-check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cd-unit-tests:
+    name: Exhibition CD / isolated unittest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Run all CD unit tests
+        working-directory: tools/exhibition_cd
+        run: python -B -m unittest discover -v

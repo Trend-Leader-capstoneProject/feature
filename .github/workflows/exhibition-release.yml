@@ -1,0 +1,133 @@
+name: Exhibition API release
+
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Exact approved dev commit SHA
+        required: true
+        type: string
+      ci_run_id:
+        description: Successful push CI run ID for that exact SHA
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: exhibition-api-release
+  cancel-in-progress: false
+
+jobs:
+  verify-source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Reject untrusted ref and input
+        shell: bash
+        env:
+          APPROVED_SHA: ${{ inputs.revision }}
+          CI_RUN_ID: ${{ inputs.ci_run_id }}
+          REF_PROTECTED: ${{ github.ref_protected }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == 'Trend-Leader-capstoneProject/feature' ]]
+          [[ "$GITHUB_REF" == 'refs/heads/dev' && "$REF_PROTECTED" == 'true' ]]
+          [[ "$APPROVED_SHA" =~ ^[0-9a-f]{40}$ && "$APPROVED_SHA" == "$GITHUB_SHA" ]]
+          [[ "$CI_RUN_ID" =~ ^[1-9][0-9]{0,19}$ ]]
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Check exact successful product CI
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_RUN_ID: ${{ inputs.ci_run_id }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CI_RUN_ID" > "$RUNNER_TEMP/ci-run.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CI_RUN_ID/jobs?filter=latest&per_page=100" > "$RUNNER_TEMP/ci-jobs.json"
+          python -B tools/exhibition_cd/release_evidence.py ci "$GITHUB_SHA" "$CI_RUN_ID" "$RUNNER_TEMP/ci-run.json" "$RUNNER_TEMP/ci-jobs.json"
+      - name: Verify CD helpers at exact release SHA
+        working-directory: tools/exhibition_cd
+        run: python -B -m unittest discover -v
+
+  publish:
+    needs: verify-source
+    if: github.ref == 'refs/heads/dev' && github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    # Administrators must preconfigure required reviewers and dev-only restriction.
+    environment: exhibition-release
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/trend-leader-capstoneproject/trend-leader-backend
+      CI_RUN_ID: ${{ inputs.ci_run_id }}
+    steps:
+      - name: Check release enablement
+        shell: bash
+        env:
+          RELEASE_ENABLED: ${{ vars.EXHIBITION_RELEASE_ENABLED }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_ENABLED" == 'true' ]]
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Build and check exact archived backend
+        id: build
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          context=$(mktemp -d)
+          trap 'rm -rf -- "$context"' EXIT
+          git archive "$GITHUB_SHA" backend | tar -x -C "$context"
+          tag="$IMAGE:sha-$GITHUB_SHA-run-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          docker build --platform linux/amd64 \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --tag "$tag" "$context/backend"
+          docker run --rm --network none --entrypoint python "$tag" -m pip check
+          docker run --rm --network none --entrypoint python "$tag" -m compileall -q /app/app
+          docker image inspect "$tag" > "$RUNNER_TEMP/local-image.json"
+          python -B tools/exhibition_cd/release_evidence.py local "$GITHUB_SHA" "$RUNNER_TEMP/local-image.json"
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+      - name: Publish and record immutable image evidence
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+          IMAGE_TAG: ${{ steps.build.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Recheck CI after any environment wait, before registry login.
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CI_RUN_ID" > "$RUNNER_TEMP/ci-run.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CI_RUN_ID/jobs?filter=latest&per_page=100" > "$RUNNER_TEMP/ci-jobs.json"
+          python -B tools/exhibition_cd/release_evidence.py ci "$GITHUB_SHA" "$CI_RUN_ID" "$RUNNER_TEMP/ci-run.json" "$RUNNER_TEMP/ci-jobs.json"
+          export DOCKER_CONFIG=$(mktemp -d)
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true; rm -rf -- "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          unset GHCR_TOKEN GH_TOKEN
+          docker push "$IMAGE_TAG"
+          docker buildx imagetools inspect "$IMAGE_TAG" --format '{{json .Manifest}}' > "$RUNNER_TEMP/descriptor.json"
+          digest=$(python -B tools/exhibition_cd/release_evidence.py digest "$RUNNER_TEMP/descriptor.json")
+          docker buildx imagetools inspect "$IMAGE@$digest" --raw > "$RUNNER_TEMP/manifest.json"
+          python -B tools/exhibition_cd/release_evidence.py manifest "$GITHUB_SHA" "$CI_RUN_ID" "$GITHUB_RUN_ID" "$RUNNER_TEMP/local-image.json" "$RUNNER_TEMP/descriptor.json" "$RUNNER_TEMP/manifest.json" > "$RUNNER_TEMP/release.json"
+          cat "$RUNNER_TEMP/release.json" | tee -a "$GITHUB_STEP_SUMMARY"
