@@ -46,11 +46,13 @@ def collect(baseline, release):
     gate.collect("check", baseline, release, preflight, audit)
     started = time.monotonic()
     before = preservation.capture()
+    preservation.require_legacy_safe(before)
     for target in ("reader", "https"):
         preservation.verify_page(
             audit.request_route(target, "/api/trends?limit=50", baseline.https_host),
             before["legacy"])
     after = preservation.capture()
+    preservation.require_legacy_safe(after)
     preservation.same_data(before, after)
     require(before["legacy"] == after["legacy"] and
             before["explore"] == after["explore"] and

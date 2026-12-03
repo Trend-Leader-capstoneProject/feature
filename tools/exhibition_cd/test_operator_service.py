@@ -24,6 +24,14 @@ class CompletedRecoveryTests(unittest.TestCase):
                          "ROLLED_BACK")
         self.assertEqual(len(self.ops.containers), 4)
 
+    def test_completed_known_stopped_candidate_can_be_restored(self):
+        import cutover
+        self.apply()
+        self.ops.containers["d" * 64]["State"]["Running"] = False
+        self.assertEqual(cutover.rollback(self.release, self.deployment, self.lock,
+                                         self.directory, self.ops, completed=True).phase,
+                         "ROLLED_BACK")
+
     def test_completed_wrong_active_release_rejected(self):
         import cutover
         self.apply()
@@ -119,6 +127,38 @@ class ServiceTests(unittest.TestCase):
              patch.object(self.ops, "verify_pair", side_effect=Hold("TREND_DATA_DRIFT")):
             with self.assertRaisesRegex(Hold, "TREND_DATA_DRIFT"):
                 self.ops.verify_final(self.ops.release, {}, {})
+
+    def test_recovery_explore_data_blocks_before_mutation(self):
+        old = {"reader": "a" * 64, "auth": "b" * 64}
+        new = {"reader": "c" * 64, "auth": "d" * 64}
+        self.engine.list_names.return_value = [service.preflight.NAMES["reader"]]
+        self.engine.inspect.return_value = {"Id": new["reader"], "State": {"Running": True}}
+        with patch.object(service.audit, "audit_database"), \
+             patch.object(service.preservation, "capture", return_value={"explore_source_count": 1}):
+            with self.assertRaisesRegex(Hold, "LEGACY_EXPLORE_POLICY_HOLD"):
+                self.ops.recovery_snapshot(old, new)
+        self.engine.stop.assert_not_called()
+
+    def test_recovery_uses_known_auth_if_reader_absent(self):
+        old = {"reader": "a" * 64, "auth": "b" * 64}
+        new = {"reader": "c" * 64, "auth": "d" * 64}
+        self.engine.list_names.return_value = [service.preflight.NAMES["auth"]]
+        self.engine.inspect.return_value = {"Id": old["auth"], "State": {"Running": True}}
+        snapshot = {"explore_source_count": 0}
+        with patch.object(service.audit, "audit_database") as db, \
+             patch.object(service.preservation, "capture", return_value=snapshot) as capture:
+            self.assertEqual(self.ops.recovery_snapshot(old, new), snapshot)
+            db.assert_called_once_with("auth")
+            capture.assert_called_once_with("auth")
+
+    def test_recovery_no_running_known_api_holds(self):
+        old = {"reader": "a" * 64, "auth": "b" * 64}
+        new = {"reader": "c" * 64, "auth": "d" * 64}
+        self.engine.list_names.return_value = []
+        with patch.object(service.preservation, "capture") as capture:
+            with self.assertRaisesRegex(Hold, "RECOVERY_DB_PROBE_UNAVAILABLE"):
+                self.ops.recovery_snapshot(old, new)
+            capture.assert_not_called()
 
     def test_nonroot_cli_holds(self):
         with patch.object(service.os, "geteuid", return_value=1000):

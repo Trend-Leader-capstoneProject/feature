@@ -54,6 +54,7 @@ class FakeEngine:
                             "StartedAt": "0001-01-01T00:00:00Z"})
         value["Config"]["Image"] = release.image_id
         value["Config"]["Labels"]["org.opencontainers.image.revision"] = release.revision
+        value["Config"]["Labels"]["org.opencontainers.image.source"] = "https://github.com/Trend-Leader-capstoneProject/feature"
         self.containers[cid] = value
         if self.failure == "stage" and cid == "d" * 64:
             raise OSError("unknown create outcome")

@@ -117,10 +117,14 @@ class OperatorService:
     def read_data(self, policy):
         started = time.monotonic()
         before = preservation.capture()
+        if policy == "legacy":
+            preservation.require_legacy_safe(before)
         for target in ("reader", "https"):
             preservation.verify_page(audit.request_route(
                 target, "/api/trends?limit=50", self.baseline.https_host), before[policy])
         after = preservation.capture()
+        if policy == "legacy":
+            preservation.require_legacy_safe(after)
         preservation.same_data(before, after)
         require(before[policy] == after[policy] and time.monotonic() - started < 30,
                 "VISIBILITY_WINDOW_DRIFT")
@@ -176,6 +180,25 @@ class OperatorService:
         self.authorize(release, self.deployment_id, "apply")
         return result
 
+    def recovery_snapshot(self, old_ids, new_ids):
+        """Read using a known currently running API, not a new credential.
+        No HTTP health requirement; no fallback after a failed DB probe.
+        """
+        available = set(self.list_names())
+        for role in cutover.ROLES:
+            name = preflight.NAMES[role]
+            if name not in available:
+                continue
+            active = self.inspect(name)
+            require(active["Id"] in {old_ids[role], new_ids[role]}, "RECOVERY_ACTIVE_ID")
+            if active["State"]["Running"] is not True:
+                continue
+            audit.audit_database(role)
+            data = preservation.capture(role)
+            preservation.require_legacy_safe(data)
+            return data
+        raise Hold("RECOVERY_DB_PROBE_UNAVAILABLE")
+
     def recovery_preflight(self, release, entry):
         old_ids = {"reader": entry.old_reader, "auth": entry.old_auth}
         new_ids = {"reader": entry.new_reader, "auth": entry.new_auth}
@@ -194,12 +217,15 @@ class OperatorService:
             verify_equivalent(prior, candidate, release)
             old[role] = prior
         audit.verify_reader_sources(old["reader"], self.baseline.reader_sources)
+        current = self.recovery_snapshot(old_ids, new_ids)
         if entry.phase == "COMPLETED":
             for role in cutover.ROLES:
                 require(self.inspect(preflight.NAMES[role])["Id"] == new_ids[role],
                         "RECOVERY_ACTIVE_RELEASE")
             self.proof = evidence.build(self.deployment_id, self.baseline_raw,
-                                        self.release_raw, preservation.capture(), old)
+                                        self.release_raw, current, old)
+        else:
+            preservation.same_data(self.proof, current)
         self.authorize(release, self.deployment_id, "rollback")
         evidence.write(self.deployment_id, "rollback", self.proof)
         return True

@@ -160,7 +160,9 @@ def rollback(release, deployment_id, lock_path, directory, ops, *, completed=Fal
                     "RECOVERY_STAGE_RUNNING")
             if completed:
                 expect(ops, old_ids[role], retained, False)
-                expect(ops, new_ids[role], base, True)
+                # Completed release may have a crashed/stopped API. Exact
+                # identity is required, but running is not a rollback precondition.
+                expect(ops, new_ids[role], base, candidate["State"]["Running"])
             verify_equivalent(prior, candidate, release)
         if entry.phase not in {"HOLD", "COMPLETED"}:
             entry = store.append(entry, "HOLD")

@@ -15,7 +15,7 @@ from urllib.parse import quote
 from contract import Hold, Release
 from cutover import ROLES, names
 from gate import stable
-from staging_contract import endpoints
+from staging_contract import endpoints, release_labels
 
 DOCKER = ("/usr/bin/docker", "--host", "unix:///var/run/docker.sock")
 SOCKET = "/var/run/docker.sock"
@@ -55,8 +55,7 @@ def create_payload(old, release):
     config = copy.deepcopy(old["Config"])
     require(not {"HostConfig", "NetworkingConfig"} & set(config), "INVALID_CONFIG")
     config["Image"] = release.image_id
-    config["Labels"] = {**(config.get("Labels") or {}),
-                        "org.opencontainers.image.revision": release.revision}
+    config["Labels"] = release_labels(config.get("Labels"), release)
     config["HostConfig"] = copy.deepcopy(old["HostConfig"])
     config["NetworkingConfig"] = {"EndpointsConfig": endpoints(old)}
     return config

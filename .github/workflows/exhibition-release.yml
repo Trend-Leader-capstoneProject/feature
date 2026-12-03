@@ -57,6 +57,9 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CI_RUN_ID" > "$RUNNER_TEMP/ci-run.json"
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CI_RUN_ID/jobs?filter=latest&per_page=100" > "$RUNNER_TEMP/ci-jobs.json"
           python -B tools/exhibition_cd/release_evidence.py ci "$GITHUB_SHA" "$CI_RUN_ID" "$RUNNER_TEMP/ci-run.json" "$RUNNER_TEMP/ci-jobs.json"
+      - name: Verify CD helpers at exact release SHA
+        working-directory: tools/exhibition_cd
+        run: python -B -m unittest discover -v
 
   publish:
     needs: verify-source

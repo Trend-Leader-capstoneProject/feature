@@ -68,7 +68,7 @@ try:
     result = {"tables": {}}
     with engine.connect() as conn:
         db, user = conn.execute(text("SELECT DATABASE(), CURRENT_USER()")).one()
-        require(db == "trend_leader_exhibition" and user == "tl_exhibition_reader@%",
+        require(db == "trend_leader_exhibition" and user == "tl_exhibition_" + ROLE + "@%",
                 "DB_TARGET_MISMATCH")
         conn.rollback()
         conn.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
@@ -94,6 +94,10 @@ try:
             "SELECT trend_id, status, last_collected_at FROM trends").all()
         sources = conn.exec_driver_sql(
             "SELECT trend_id, platform, external_id, collected_at FROM trend_sources").all()
+        # SQL collation semantics match the database namespace comparison.
+        result["explore_source_count"] = conn.exec_driver_sql(
+            "SELECT COUNT(*) FROM trend_sources WHERE platform = 'ETC' "
+            "AND external_id LIKE 'searchapi-explore-topic:%'").scalar_one()
         # For a bounded window, check visibility on both sides. A TTL boundary
         # during checks is HOLD rather than falsely reporting lost data.
         for policy in ("legacy", "explore"):
@@ -111,31 +115,44 @@ except Exception:
 '''
 
 
-def capture():
-    # The fixed probe is run by the existing read-only Reader principal.
+def capture(role="reader"):
+    # Auth is allowed only for recovery when the Reader is unavailable.
+    # Both use the same fixed read-only transaction, never user tables.
+    require(role in {"reader", "auth"}, "DATA_ROLE_INVALID")
     source = ("import json\nfrom datetime import datetime, timedelta\n"
               "class Hold(ValueError): pass\n"
               + "\n".join(f"{key} = {value!r}" for key, value in (
-                  ("TABLES", TABLES), ("ROW_LIMIT", ROW_LIMIT), ("MAX_BYTES", MAX_BYTES)))
+                  ("TABLES", TABLES), ("ROW_LIMIT", ROW_LIMIT), ("MAX_BYTES", MAX_BYTES),
+                  ("ROLE", role)))
               + "\n" + inspect.getsource(require) + "\n" + inspect.getsource(visible_ids)
               + "\n" + PROBE)
     result = audit.run_fixed(["/usr/bin/docker", "--host", "unix:///var/run/docker.sock",
-                              "exec", audit.NAMES["reader"], "python", "-B", "-c", source])
+                              "exec", audit.NAMES[role], "python", "-B", "-c", source])
     require(result.returncode == 0 and len(result.stdout) <= 16384, "DATA_SNAPSHOT_HOLD")
     raw = json.loads(result.stdout)
-    require(type(raw) is dict and set(raw) == {"tables", "legacy", "explore"}
+    require(type(raw) is dict and set(raw) == {"tables", "legacy", "explore", "explore_source_count"}
             and set(raw["tables"]) == set(TABLES), "DATA_SNAPSHOT_SHAPE")
     for table in raw["tables"].values():
         require(type(table) is dict and set(table) == {"count", "digest"}
                 and type(table["count"]) is int and 0 <= table["count"] <= ROW_LIMIT
                 and isinstance(table["digest"], str)
                 and re.fullmatch(r"[0-9a-f]{64}", table["digest"]), "DATA_DIGEST_INVALID")
+    count = raw["explore_source_count"]
+    require(type(count) is int and 0 <= count <= raw["tables"]["trend_sources"]["count"],
+            "EXPLORE_COUNT_INVALID")
     for policy in ("legacy", "explore"):
         ids = raw[policy]
         require(type(ids) is list and len(ids) <= 50 and
                 all(type(i) is int and i > 0 for i in ids) and len(set(ids)) == len(ids),
                 "DATA_VISIBILITY_INVALID")
     return raw
+
+
+def require_legacy_safe(snapshot):
+    # Even a currently eligible or hidden Explore row can later become visible
+    # without its 48h gate in the legacy API. Never activate that policy over it.
+    require(type(snapshot.get("explore_source_count")) is int and
+            snapshot["explore_source_count"] == 0, "LEGACY_EXPLORE_POLICY_HOLD")
 
 
 def same_data(before, after):

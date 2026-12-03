@@ -2,7 +2,7 @@
 
 import re
 
-from contract import Hold, host_value_equal
+from contract import Hold, RELEASE_SOURCE, host_value_equal
 
 
 def require(ok, reason):
@@ -43,6 +43,12 @@ def verify_staged(old, new, release, stage_name):
     return verify_equivalent(old, new, release)
 
 
+def release_labels(old_labels, release):
+    return {**(old_labels or {}),
+            "org.opencontainers.image.revision": release.revision,
+            "org.opencontainers.image.source": RELEASE_SOURCE}
+
+
 def verify_equivalent(old, new, release):
     """Compare configuration independent of the container lifecycle state."""
     require(new["Image"] == release.image_id and new["Config"]["Image"] == release.image_id,
@@ -57,8 +63,7 @@ def verify_equivalent(old, new, release):
         else:
             require(type(a.get(key)) is type(b.get(key)) and a.get(key) == b.get(key),
                     "STAGE_CONFIG_MISMATCH")
-    expected = {**(a.get("Labels") or {}),
-                "org.opencontainers.image.revision": release.revision}
+    expected = release_labels(a.get("Labels"), release)
     require(b.get("Labels") == expected, "STAGE_LABEL_MISMATCH")
     a, b = old["HostConfig"], new["HostConfig"]
     require(all(host_value_equal(key, a.get(key), b.get(key)) for key in set(a) | set(b)),

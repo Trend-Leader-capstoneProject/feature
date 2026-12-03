@@ -3,6 +3,8 @@
 import re
 from dataclasses import dataclass
 
+RELEASE_SOURCE = "https://github.com/Trend-Leader-capstoneProject/feature"
+
 
 class Hold(ValueError):
     """A deployment precondition failed."""

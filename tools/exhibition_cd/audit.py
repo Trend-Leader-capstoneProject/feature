@@ -4,6 +4,8 @@ import inspect
 import re
 import subprocess
 
+from contract import RELEASE_SOURCE
+
 DB = "trend_leader_exhibition"
 REVISION = "d3a9f27c6b41"
 ROLES = {role: "tl_exhibition_" + role for role in ("auth", "reader")}
@@ -166,6 +168,8 @@ def verify_local_image(image, release):
     labels = (image.get("Config") or {}).get("Labels") or {}
     require(labels.get("org.opencontainers.image.revision") == release.revision,
             "IMAGE_REVISION_MISMATCH")
+    require(labels.get("org.opencontainers.image.source") == RELEASE_SOURCE,
+            "IMAGE_SOURCE_MISMATCH")
 
 
 def verify_reader_sources(container, expected):

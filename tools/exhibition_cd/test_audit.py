@@ -97,11 +97,16 @@ class AuditTests(unittest.TestCase):
                             revision="c" * 40)
         image = {"Id": r.image_id, "Os": "linux", "Architecture": "amd64",
                  "RepoDigests": ["ghcr.io/trend-leader-capstoneproject/trend-leader-backend@" + r.manifest_digest],
-                 "Config": {"Labels": {"org.opencontainers.image.revision": r.revision}}}
+                 "Config": {"Labels": {"org.opencontainers.image.revision": r.revision,
+                                      "org.opencontainers.image.source": "https://github.com/Trend-Leader-capstoneProject/feature"}}}
         a.verify_local_image(image, r)
         for key, value in (("Id", r.manifest_digest), ("Architecture", "arm64"), ("RepoDigests", [])):
             with self.subTest(key=key), self.assertRaises(a.AuditHold):
                 a.verify_local_image(dict(image, **{key: value}), r)
+
+        image["Config"]["Labels"].pop("org.opencontainers.image.source")
+        with self.assertRaisesRegex(a.AuditHold, "IMAGE_SOURCE_MISMATCH"):
+            a.verify_local_image(image, r)
 
     def test_reader_source_drift(self):
         expected = {"/run/secrets/api_jwt_secret": "/protected/a", "/run/secrets/reader_password": "/protected/b"}

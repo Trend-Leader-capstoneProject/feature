@@ -21,6 +21,7 @@ class StagingTests(unittest.TestCase):
                                "StartedAt": "0001-01-01T00:00:00Z"}, RestartCount=0)
         self.new["Config"]["Image"] = self.release.image_id
         self.new["Config"]["Labels"]["org.opencontainers.image.revision"] = self.release.revision
+        self.new["Config"]["Labels"]["org.opencontainers.image.source"] = "https://github.com/Trend-Leader-capstoneProject/feature"
         self.new["HostConfig"]["OomKillDisable"] = False
         self.new["NetworkSettings"]["Networks"]["proxy"]["IPAddress"] = ""
 
@@ -57,6 +58,14 @@ class StagingTests(unittest.TestCase):
     def test_alias_drift(self):
         self.new["NetworkSettings"]["Networks"]["proxy"]["Aliases"] = []
         with self.assertRaisesRegex(Hold, "STAGE_NETWORK_MISMATCH"):
+            self.verify()
+
+    def test_missing_or_wrong_release_source_label(self):
+        del self.new["Config"]["Labels"]["org.opencontainers.image.source"]
+        with self.assertRaisesRegex(Hold, "STAGE_LABEL_MISMATCH"):
+            self.verify()
+        self.new["Config"]["Labels"]["org.opencontainers.image.source"] = "https://example.invalid"
+        with self.assertRaisesRegex(Hold, "STAGE_LABEL_MISMATCH"):
             self.verify()
 
     def test_image_or_label_drift(self):

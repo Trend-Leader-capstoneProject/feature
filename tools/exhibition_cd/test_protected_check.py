@@ -100,6 +100,26 @@ class DataTests(unittest.TestCase):
         self.assertEqual(p.visible_ids(trends, sources, now, explore=True), [7, 6])
         self.assertEqual(p.visible_ids(trends, sources, now, explore=False), [7, 6, 2, 1])
 
+    def test_legacy_policy_requires_zero_explore_even_when_visible_sets_equal(self):
+        for count in (1, 9, None, False, -1):
+            with self.subTest(count=count), self.assertRaisesRegex(Hold, "LEGACY_EXPLORE_POLICY_HOLD"):
+                p.require_legacy_safe({"explore_source_count": count,
+                                       "legacy": [1], "explore": [1]})
+        p.require_legacy_safe({"explore_source_count": 0})
+
+    def test_recovery_probe_only_fixed_roles(self):
+        def runner(args):
+            self.assertEqual(args[4], p.audit.NAMES["auth"])
+            self.assertIn("ROLE = 'auth'", args[-1])
+            compile(args[-1], "<fixed-probe>", "exec")
+            return Mock(returncode=2, stdout="")
+        with patch.object(p.audit, "run_fixed", side_effect=runner) as mocked:
+            with self.assertRaises(Hold):
+                p.capture("auth")
+            with self.assertRaises(Hold):
+                p.capture("writer")
+            mocked.assert_called_once()
+
     def test_equal_count_different_digest_rejected(self):
         before = {"tables": {"trends": {"count": 3, "digest": "a"}}}
         after = copy.deepcopy(before)

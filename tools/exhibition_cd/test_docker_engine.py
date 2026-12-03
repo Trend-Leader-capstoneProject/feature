@@ -28,6 +28,8 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(payload["Env"], original["Config"]["Env"])
         self.assertEqual(payload["Image"], self.release.image_id)
         self.assertEqual(payload["Labels"]["org.opencontainers.image.revision"], self.release.revision)
+        self.assertEqual(payload["Labels"]["org.opencontainers.image.source"],
+                         "https://github.com/Trend-Leader-capstoneProject/feature")
         self.assertEqual(payload["NetworkingConfig"]["EndpointsConfig"]["proxy"]["Aliases"], ["reader"])
 
     def test_reject_unbound_and_other_service(self):
