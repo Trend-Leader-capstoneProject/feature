@@ -20,8 +20,11 @@ from app.trend_collection.explore_followup_budget import (
 from app.trend_collection.publication_policy import _digest
 from app.trend_collection.searchapi_explore_snapshot import field_batch_id
 from app.trend_collection.supply_adapter import SupplyBlocked
-from scripts import explore_supply_control as control
-from scripts import run_auto_supply as base, run_explore_supply as runner
+from scripts import (
+    explore_supply_control as control,
+    run_auto_supply as base,
+    run_explore_supply as runner,
+)
 
 NOW = datetime.fromtimestamp(WSL_COOLDOWN_FLOOR, UTC)
 STAMP = int(NOW.timestamp())
