@@ -566,6 +566,85 @@ describe("TrendCard", () => {
     expect(screen.getByRole("button", { name: "원문 보기" })).toBeTruthy();
   });
 
+  const exploreSourceUrl = (cat: number) =>
+    `https://trends.google.com/trends/explore?date=now%207-d&geo=KR&cat=${cat}&hl=ko`;
+
+  test.each([5, 41, 3, 71, 68, 44])(
+    "Explore cat=%i는 Google Trends 관측 출처와 관련 검색을 제공한다",
+    async (cat) => {
+      const onOpenSource = jest.fn();
+      const sourceUrl = exploreSourceUrl(cat);
+      const title = "  인공지능 & AI / 신제품? #1  ";
+      const encoded = encodeURIComponent(title.trim());
+      await render(<TrendCard onOpenSource={onOpenSource} trend={createTrend({
+        title,
+        latest_source: { ...interestSource, source_url: sourceUrl },
+        // Explore does not inherit the legacy direct-article contract.
+        related_articles: [reference],
+      })} />);
+      expect(screen.getByText("Google Trends")).toBeTruthy();
+      expect(screen.queryByText("기타")).toBeNull();
+      expect(screen.queryByRole("button", { name: "원문 보기" })).toBeNull();
+      expect(screen.queryByText("관련 뉴스")).toBeNull();
+      expect(screen.queryByRole("button", { name: /기사 보기/ })).toBeNull();
+      expect(onOpenSource).not.toHaveBeenCalled();
+      await fireEvent.press(screen.getByRole("button", { name: "관련 정보 검색" }));
+      await fireEvent.press(screen.getByRole("button", { name: "관련 뉴스 검색" }));
+      await fireEvent.press(screen.getByRole("button", { name: "관측 출처 보기" }));
+      expect(onOpenSource.mock.calls).toEqual([
+        [`https://www.google.com/search?hl=ko&q=${encoded}`],
+        [`https://news.google.com/search?hl=ko&gl=KR&ceid=KR%3Ako&q=${encoded}`],
+        [sourceUrl],
+      ]);
+    },
+  );
+
+  test.each([
+    exploreSourceUrl(999),
+    exploreSourceUrl(5).replace("trends.google.com", "trends.google.com.example.org"),
+    exploreSourceUrl(5).replace("geo=KR", "geo=US"),
+    exploreSourceUrl(5) + "&q=unapproved",
+    exploreSourceUrl(5) + "#fragment",
+    "https://trends.google.com/",
+  ])("계약 밖 URL에는 Explore 관련 검색을 활성화하지 않는다: %s", async (url) => {
+    const onOpenSource = jest.fn();
+    await render(<TrendCard onOpenSource={onOpenSource} trend={createTrend({
+      latest_source: { ...interestSource, source_url: url },
+    })} />);
+    expect(screen.getByText("기타")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "관련 정보 검색" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "관련 뉴스 검색" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "관측 출처 보기" })).toBeNull();
+    await fireEvent.press(screen.getByRole("button", { name: "원문 보기" }));
+    expect(onOpenSource).toHaveBeenCalledWith(url);
+  });
+
+  test("Explore URL이어도 기존 ETC platform 계약이 아니면 검색을 제공하지 않는다", async () => {
+    await render(<TrendCard onOpenSource={jest.fn()} trend={createTrend({
+      latest_source: {
+        ...interestSource, platform: "GOOGLE", source_url: exploreSourceUrl(5),
+      },
+    })} />);
+    expect(screen.getByText("Google")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "관련 뉴스 검색" })).toBeNull();
+    expect(screen.getByRole("button", { name: "원문 보기" })).toBeTruthy();
+  });
+
+  test.each(["   ", "\uD800"])(
+    "Explore 제목이 비어 있거나 인코딩할 수 없으면 관측 출처만 유지한다",
+    async (title) => {
+      const onOpenSource = jest.fn();
+      const sourceUrl = exploreSourceUrl(5);
+      await render(<TrendCard onOpenSource={onOpenSource} trend={createTrend({
+        title, latest_source: { ...interestSource, source_url: sourceUrl },
+      })} />);
+      expect(screen.queryByRole("button", { name: "관련 정보 검색" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "관련 뉴스 검색" })).toBeNull();
+      await fireEvent.press(screen.getByRole("button", { name: "관측 출처 보기" }));
+      expect(onOpenSource.mock.calls).toEqual([[sourceUrl]]);
+    },
+  );
+
   test("Personalized TrendCard는 순번 없이 기존 콘텐츠를 표시한다", async () => {
     await render(<TrendCard onOpenSource={jest.fn()} trend={createTrend()} />);
 

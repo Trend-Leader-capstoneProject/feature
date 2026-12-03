@@ -23,6 +23,14 @@ export interface TrendSourceSectionProps {
 const INTEREST_SOURCE_URL =
   "https://trends.google.com/trending?geo=KR&hl=ko&hours=24";
 
+// Exact stored Explore observation URLs; mirror the six frozen root cats.
+// Do not recognize arbitrary Google URLs or change the persisted source.
+const EXPLORE_SOURCE_URLS = new Set(
+  [5, 41, 3, 71, 68, 44].map((cat) =>
+    `https://trends.google.com/trends/explore?date=now%207-d&geo=KR&cat=${cat}&hl=ko`,
+  ),
+);
+
 function getPlatformLabel(
   platform: TrendSourcePlatform,
 ): string {
@@ -126,6 +134,9 @@ export function TrendSourceSection({
 
   const interest =
     source.platform === "ETC" && source.source_url === INTEREST_SOURCE_URL;
+  const explore =
+    source.platform === "ETC" && EXPLORE_SOURCE_URLS.has(source.source_url);
+  const observation = interest || explore;
   const igdb =
     source.platform === "ETC" &&
     /^https:\/\/www\.igdb\.com\/games\/[a-z0-9][a-z0-9-]{0,254}$/.test(
@@ -136,13 +147,14 @@ export function TrendSourceSection({
     /^https:\/\/github\.com\/godotengine\/godot-builds\/releases\/tag\/[0-9]+\.[0-9]+(?:\.[0-9]+)?-(?:stable|beta[0-9]+|rc[0-9]+|dev[0-9]+)$/.test(
       source.source_url,
     );
-  const platformLabel = interest ? "Google Trends" : igdb ? "IGDB"
+  const platformLabel = observation ? "Google Trends" : igdb ? "IGDB"
     : godot ? "GitHub" : getPlatformLabel(source.platform);
-  const sourceLabel = interest ? "관측 출처 보기" : "원문 보기";
+  const sourceLabel = observation ? "관측 출처 보기" : "원문 보기";
+  // Direct-article policy is still limited to legacy Trending Now sources.
   const articles = interest ? visibleArticles(relatedArticles) : [];
 
   let encodedTopic: string | null = null;
-  if (interest && topic?.trim()) {
+  if (observation && topic?.trim()) {
     try {
       encodedTopic = encodeURIComponent(topic.trim());
     } catch {
