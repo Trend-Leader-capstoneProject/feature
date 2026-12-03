@@ -128,6 +128,12 @@ def _stamp(clock, previous):
     return now
 
 
+def _followup_window_open(profile, now):
+    # Match the existing minimum lifetime enforced at slot issuance.
+    return (followup(profile) is None
+            or utc(profile.valid_until).timestamp() - now >= CHILD_TIMEOUT)
+
+
 def _outcome(root, status, counts=None):
     return {"root": root, "status": status,
             **(counts or {"inserted": 0, "refreshed": 0, "skipped": 0})}
@@ -190,6 +196,8 @@ def cycle(profile, path, state, *, invoke, clock=time.time,
     if now < state["not_before"]:
         return {"status": "HOLD", "reason": "EXPLORE_COOLDOWN"}
     profile.validate_time(datetime.fromtimestamp(now, UTC))
+    if not _followup_window_open(profile, now):
+        return {"status": "HOLD", "reason": "EXPLORE_APPROVAL_TOO_SHORT"}
     group = state["next_group"]
     work = {**state, "ordinal": state["ordinal"] + 1, "pending": True,
             "last_clock": now, "outcomes": []}
@@ -281,7 +289,7 @@ def _check_journal(profile, ordinal, *, initializing=False):
     ids = [
         field_batch_id(root, slot)
         for slot in range(first, upper + 1)
-        for root in GROUPS[(slot - 1) % len(GROUPS)]
+        for group in GROUPS for root in group
     ]
     journal = base.OperationalJournal(profile)
     with journal._locked() as conn:
@@ -355,7 +363,7 @@ def _initialize_followup(profile, path, previous, now):
                 and _read_record(slot_path) != {"disabled": True})):
         raise RuntimeError("EXPLORE_FOLLOWUP_INITIALIZE_BLOCKED")
     state = validate_state(followup_state(profile, previous, now), profile)
-    if state["not_before"] >= utc(profile.valid_until).timestamp():
+    if not _followup_window_open(profile, state["not_before"]):
         raise RuntimeError("EXPLORE_FOLLOWUP_WINDOW_TOO_SHORT")
     _verify_reservations(profile, state["ordinal"])
     _check_journal(profile, state["ordinal"], initializing=True)
@@ -504,7 +512,8 @@ def main():
                 if args.action == "check":
                     _, upper = bounds(profile)
                     if (state["pending"] or state["ordinal"] >= upper
-                            or now < state["not_before"]):
+                            or now < state["not_before"]
+                            or not _followup_window_open(profile, now)):
                         print(json.dumps({"status": "HOLD", "reason": "NOT_DUE"}))
                         return 2
                     print(json.dumps({"status": "ELIGIBLE_NO_REQUESTS"}))

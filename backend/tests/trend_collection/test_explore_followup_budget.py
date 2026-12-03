@@ -360,7 +360,10 @@ def test_journal_collision_and_unresolved_are_checked(monkeypatch):
     ids = conn.execute.call_args.args[1]
     assert field_batch_id("IT_DIGITAL", 1) in ids
     assert field_batch_id("FOOD", 6) in ids
-    assert len(ids) == 18
+    # Old profiles did not enforce group parity at slot parsing.
+    assert field_batch_id("FOOD", 5) in ids
+    assert field_batch_id("GAME", 6) in ids
+    assert len(ids) == 36
 
 
 def test_issue_requires_reserved_current_state_and_disabled_slot(
@@ -392,3 +395,44 @@ def test_old_profile_cannot_run_after_followup_marker(tmp_path, monkeypatch):
     old = base.parse_profile(value, NOW, explore=True)
     with pytest.raises(RuntimeError, match="EXPLORE_FOLLOWUP_ALREADY_ISSUED"):
         control._verify_issuance(old)
+
+
+@pytest.mark.parametrize("seconds,allowed", [(269, False), (270, True)])
+def test_followup_window_matches_slot_lifetime_before_reservation(
+    tmp_path, seconds, allowed,
+):
+    value = raw()
+    value["valid_until"] = (NOW + timedelta(seconds=seconds)).isoformat()
+    p = base.parse_profile(value, NOW, explore=True)
+    current = control.followup_state(p, previous(), STAMP)
+    persist = Mock()
+    child = Mock(return_value=(0, {"status": "NO_ELIGIBLE_CANDIDATE"}))
+    result = control.cycle(
+        p, tmp_path / "state", current, invoke=child,
+        persist=persist, clock=lambda: STAMP,
+    )
+    if allowed:
+        assert result["status"] == "COMPLETED"
+        assert child.call_count == 3
+        persist.assert_called()
+    else:
+        assert result["reason"] == "EXPLORE_APPROVAL_TOO_SHORT"
+        persist.assert_not_called()
+        child.assert_not_called()
+
+
+def test_followup_initialize_rejects_insufficient_window_before_issuance(
+    tmp_path, monkeypatch,
+):
+    value = raw()
+    value["valid_until"] = (NOW + timedelta(seconds=269)).isoformat()
+    p = base.parse_profile(value, NOW, explore=True)
+    monkeypatch.setattr(base, "CONTROL", tmp_path)
+    journal = Mock()
+    monkeypatch.setattr(control, "_check_journal", journal)
+    with pytest.raises(RuntimeError, match="EXPLORE_FOLLOWUP_WINDOW_TOO_SHORT"):
+        control._initialize_followup(
+            p, tmp_path / control.STATE_NAME, previous(), STAMP,
+        )
+    journal.assert_not_called()
+    assert not list(tmp_path.iterdir())
