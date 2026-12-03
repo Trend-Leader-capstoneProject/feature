@@ -1,0 +1,81 @@
+import copy
+import unittest
+
+from contract import Hold, Release
+from staging_contract import verify_staged
+
+
+class StagingTests(unittest.TestCase):
+    def setUp(self):
+        self.release = Release("a" * 40, "sha256:" + "b" * 64, "sha256:" + "c" * 64)
+        self.old = {"Id": "d" * 64, "Name": "/reader", "Image": "old",
+                    "State": {"Running": True}, "Config": {"Image": "old",
+                    "Env": ["A=synthetic", "B=synthetic"], "Labels": {"role": "reader"}},
+                    "HostConfig": {"ReadonlyRootfs": True, "OomKillDisable": None},
+                    "Mounts": [{"Type": "bind", "Source": "/private/a", "Destination": "/a",
+                                "RW": False}], "NetworkSettings": {"Networks": {
+                                    "proxy": {"Aliases": ["reader"], "IPAddress": "10.0.0.1"}}}}
+        self.new = copy.deepcopy(self.old)
+        self.new.update(Id="e" * 64, Name="/stage", Image=self.release.image_id,
+                        State={"Status": "created", "Running": False,
+                               "StartedAt": "0001-01-01T00:00:00Z"}, RestartCount=0)
+        self.new["Config"]["Image"] = self.release.image_id
+        self.new["Config"]["Labels"]["org.opencontainers.image.revision"] = self.release.revision
+        self.new["Config"]["Labels"]["org.opencontainers.image.source"] = "https://github.com/Trend-Leader-capstoneProject/feature"
+        self.new["HostConfig"]["OomKillDisable"] = False
+        self.new["NetworkSettings"]["Networks"]["proxy"]["IPAddress"] = ""
+
+    def verify(self):
+        return verify_staged(self.old, self.new, self.release, "stage")
+
+    def test_expected_defaults_and_env_order(self):
+        self.new["Config"]["Env"].reverse()
+        self.assertEqual(self.verify(), "e" * 64)
+
+    def test_started_or_wrong_id_rejected(self):
+        self.new["State"]["StartedAt"] = "later"
+        with self.assertRaisesRegex(Hold, "STAGE_NOT_NEVER_STARTED"):
+            self.verify()
+        self.new["Id"] = self.old["Id"]
+        with self.assertRaisesRegex(Hold, "STAGE_IDENTITY"):
+            self.verify()
+
+    def test_env_drift_sanitized(self):
+        self.new["Config"]["Env"][0] = "A=changed-secret"
+        with self.assertRaisesRegex(Hold, "^STAGE_ENV_MISMATCH$"):
+            self.verify()
+
+    def test_host_drift(self):
+        self.new["HostConfig"]["OomKillDisable"] = True
+        with self.assertRaisesRegex(Hold, "STAGE_HOST_CONFIG_MISMATCH"):
+            self.verify()
+
+    def test_mount_drift(self):
+        self.new["Mounts"][0]["RW"] = True
+        with self.assertRaisesRegex(Hold, "STAGE_MOUNT_MISMATCH"):
+            self.verify()
+
+    def test_alias_drift(self):
+        self.new["NetworkSettings"]["Networks"]["proxy"]["Aliases"] = []
+        with self.assertRaisesRegex(Hold, "STAGE_NETWORK_MISMATCH"):
+            self.verify()
+
+    def test_missing_or_wrong_release_source_label(self):
+        del self.new["Config"]["Labels"]["org.opencontainers.image.source"]
+        with self.assertRaisesRegex(Hold, "STAGE_LABEL_MISMATCH"):
+            self.verify()
+        self.new["Config"]["Labels"]["org.opencontainers.image.source"] = "https://example.invalid"
+        with self.assertRaisesRegex(Hold, "STAGE_LABEL_MISMATCH"):
+            self.verify()
+
+    def test_image_or_label_drift(self):
+        self.new["Config"]["Labels"]["role"] = "auth"
+        with self.assertRaisesRegex(Hold, "STAGE_LABEL_MISMATCH"):
+            self.verify()
+        self.new["Image"] = "wrong"
+        with self.assertRaisesRegex(Hold, "STAGE_IMAGE_MISMATCH"):
+            self.verify()
+
+
+if __name__ == "__main__":
+    unittest.main()
