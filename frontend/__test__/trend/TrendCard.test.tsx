@@ -588,12 +588,15 @@ describe("TrendCard", () => {
       expect(screen.queryByText("관련 뉴스")).toBeNull();
       expect(screen.queryByRole("button", { name: /기사 보기/ })).toBeNull();
       expect(onOpenSource).not.toHaveBeenCalled();
+      expect(screen.getByText("제목 검색어 기준 · 현재 최근 7일 관심도 (기존 관측 주제와 별개)")).toBeTruthy();
       await fireEvent.press(screen.getByRole("button", { name: "관련 정보 검색" }));
       await fireEvent.press(screen.getByRole("button", { name: "관련 뉴스 검색" }));
+      await fireEvent.press(screen.getByRole("button", { name: "검색 관심도 보기" }));
       await fireEvent.press(screen.getByRole("button", { name: "관측 출처 보기" }));
       expect(onOpenSource.mock.calls).toEqual([
         [`https://www.google.com/search?hl=ko&q=${encoded}`],
         [`https://news.google.com/search?hl=ko&gl=KR&ceid=KR%3Ako&q=${encoded}`],
+        [`https://trends.google.com/explore?date=now%207-d&geo=KR&cat=${cat}&hl=ko&q=${encoded}`],
         [sourceUrl],
       ]);
     },
@@ -615,6 +618,7 @@ describe("TrendCard", () => {
     expect(screen.queryByRole("button", { name: "관련 정보 검색" })).toBeNull();
     expect(screen.queryByRole("button", { name: "관련 뉴스 검색" })).toBeNull();
     expect(screen.queryByRole("button", { name: "관측 출처 보기" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "검색 관심도 보기" })).toBeNull();
     await fireEvent.press(screen.getByRole("button", { name: "원문 보기" }));
     expect(onOpenSource).toHaveBeenCalledWith(url);
   });
@@ -627,6 +631,7 @@ describe("TrendCard", () => {
     })} />);
     expect(screen.getByText("Google")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "관련 뉴스 검색" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "검색 관심도 보기" })).toBeNull();
     expect(screen.getByRole("button", { name: "원문 보기" })).toBeTruthy();
   });
 
@@ -640,10 +645,97 @@ describe("TrendCard", () => {
       })} />);
       expect(screen.queryByRole("button", { name: "관련 정보 검색" })).toBeNull();
       expect(screen.queryByRole("button", { name: "관련 뉴스 검색" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "검색 관심도 보기" })).toBeNull();
       await fireEvent.press(screen.getByRole("button", { name: "관측 출처 보기" }));
       expect(onOpenSource.mock.calls).toEqual([[sourceUrl]]);
     },
   );
+
+  test.each(["A,B", "C++", '"quoted"', "A -B", "/m/abc", "/g/abc", "A\u0000B", "a".repeat(256)])(
+    "모호하거나 지원 범위 밖인 관심도 검색어는 기존 검색으로 대체한다: %j",
+    async (title) => {
+      await render(<TrendCard onOpenSource={jest.fn()} trend={createTrend({
+        title,
+        latest_source: { ...interestSource, source_url: exploreSourceUrl(5) },
+      })} />);
+      expect(screen.queryByRole("button", { name: "검색 관심도 보기" })).toBeNull();
+      expect(screen.getByRole("button", { name: "관련 정보 검색" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "관련 뉴스 검색" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "관측 출처 보기" })).toBeTruthy();
+    },
+  );
+
+  const glossCategory = (
+    root: NonNullable<TrendListItem["categories"][number]["parent"]["category_code"]>,
+    child: string,
+  ): TrendListItem["categories"] => [{
+    category_id: 7,
+    category_name: child,
+    parent: { category_id: 3, category_code: root, category_name: "Fixture" },
+  }];
+
+  test.each([
+    ["Semiconductor", 5, "IT_DIGITAL", "PC·하드웨어", "반도체"],
+    ["Artificial intelligence", 5, "IT_DIGITAL", "인공지능", "인공지능"],
+    ["Jacket", 68, "FASHION", "의류", "재킷"],
+    ["Coat", 68, "FASHION", "의류", "코트"],
+    ["Shoes", 68, "FASHION", "신발", "신발"],
+    ["Perfume", 44, "BEAUTY", "향수", "향수"],
+    ["Cosmetics", 44, "BEAUTY", "기타", "화장품"],
+  ] as const)(
+    "일반 용어 %s는 원문을 유지하고 한국어 참고 표현만 제공한다",
+    async (title, cat, root, child, gloss) => {
+      const onOpenSource = jest.fn();
+      await render(<TrendCard onOpenSource={onOpenSource} trend={createTrend({
+        title, categories: glossCategory(root, child),
+        latest_source: { ...interestSource, source_url: exploreSourceUrl(cat) },
+      })} />);
+      expect(screen.getByText(title)).toBeTruthy();
+      expect(screen.getByText(`한국어 참고: ${gloss}`)).toBeTruthy();
+      await fireEvent.press(screen.getByRole("button", { name: "관련 뉴스 검색" }));
+      await fireEvent.press(screen.getByRole("button", { name: "검색 관심도 보기" }));
+      expect(onOpenSource.mock.calls).toEqual([
+        [`https://news.google.com/search?hl=ko&gl=KR&ceid=KR%3Ako&q=${encodeURIComponent(title)}`],
+        [`https://trends.google.com/explore?date=now%207-d&geo=KR&cat=${cat}&hl=ko&q=${encodeURIComponent(title)}`],
+      ]);
+    },
+  );
+
+  test.each([
+    { title: "Samsung Electronics", cat: 5, categories: glossCategory("IT_DIGITAL", "기타") },
+    { title: "100 Days of Deception", cat: 3, categories: glossCategory("ENTERTAINMENT", "드라마") },
+    { title: "jacket", cat: 68, categories: glossCategory("FASHION", "의류") },
+    { title: "Jacket Pro", cat: 68, categories: glossCategory("FASHION", "의류") },
+    { title: "Jacket", cat: 5, categories: glossCategory("FASHION", "의류") },
+    { title: "Jacket", cat: 68, categories: glossCategory("GAME", "의류") },
+    { title: "Jacket", cat: 68, categories: glossCategory("FASHION", "기타") },
+    { title: "Jacket", cat: 68, categories: [] },
+    { title: "Jacket", cat: 68, categories: [...glossCategory("FASHION", "의류"), ...glossCategory("GAME", "기타")] },
+  ])("확정되지 않은 제목/분류에는 참고 표현을 표시하지 않는다: %j", async ({ title, cat, categories }) => {
+    await render(<TrendCard onOpenSource={jest.fn()} trend={createTrend({
+      title, categories,
+      latest_source: { ...interestSource, source_url: exploreSourceUrl(cat) },
+    })} />);
+    expect(screen.getByText(title)).toBeTruthy();
+    expect(screen.queryByText(/^한국어 참고:/)).toBeNull();
+  });
+
+  test.each([
+    interestSource,
+    { ...interestSource, source_url: exploreSourceUrl(68) + "&q=Jacket" },
+    { ...interestSource, platform: "GOOGLE" as const, source_url: exploreSourceUrl(68) },
+    { ...interestSource, source_url: "https://www.igdb.com/games/free-fire" },
+    { ...interestSource, source_url: godotSource.source_url },
+    null,
+  ])("Explore 계약 밖 출처에는 보조 명칭과 관심도 버튼을 추가하지 않는다: %j", async (source) => {
+    await render(<TrendCard onOpenSource={jest.fn()} trend={createTrend({
+      title: "Jacket", categories: glossCategory("FASHION", "의류"),
+      latest_source: source,
+    })} />);
+    expect(screen.getByText("Jacket")).toBeTruthy();
+    expect(screen.queryByText(/^한국어 참고:/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "검색 관심도 보기" })).toBeNull();
+  });
 
   test("Personalized TrendCard는 순번 없이 기존 콘텐츠를 표시한다", async () => {
     await render(<TrendCard onOpenSource={jest.fn()} trend={createTrend()} />);

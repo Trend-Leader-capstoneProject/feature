@@ -11,6 +11,7 @@ import type {
     TrendRelatedArticle,
     TrendSourcePlatform,
 } from "../types/trend";
+import { getExploreCategory, getExploreInterestUrl } from "../utils/explorePresentation";
 
 
 export interface TrendSourceSectionProps {
@@ -22,14 +23,6 @@ export interface TrendSourceSectionProps {
 
 const INTEREST_SOURCE_URL =
   "https://trends.google.com/trending?geo=KR&hl=ko&hours=24";
-
-// Exact stored Explore observation URLs; mirror the six frozen root cats.
-// Do not recognize arbitrary Google URLs or change the persisted source.
-const EXPLORE_SOURCE_URLS = new Set(
-  [5, 41, 3, 71, 68, 44].map((cat) =>
-    `https://trends.google.com/trends/explore?date=now%207-d&geo=KR&cat=${cat}&hl=ko`,
-  ),
-);
 
 function getPlatformLabel(
   platform: TrendSourcePlatform,
@@ -134,9 +127,9 @@ export function TrendSourceSection({
 
   const interest =
     source.platform === "ETC" && source.source_url === INTEREST_SOURCE_URL;
-  const explore =
-    source.platform === "ETC" && EXPLORE_SOURCE_URLS.has(source.source_url);
+  const explore = getExploreCategory(source) !== null;
   const observation = interest || explore;
+  const interestUrl = getExploreInterestUrl(source, topic);
   const igdb =
     source.platform === "ETC" &&
     /^https:\/\/www\.igdb\.com\/games\/[a-z0-9][a-z0-9-]{0,254}$/.test(
@@ -209,6 +202,25 @@ export function TrendSourceSection({
               <Text style={styles.openButtonLabel}>관련 뉴스 검색</Text>
             </Pressable>
           )}
+        </View>
+      )}
+
+      {interestUrl !== null && (
+        <View style={styles.sourceCopy}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="검색 관심도 보기"
+            onPress={() => onOpenSource(interestUrl)}
+            style={({ pressed }) => [
+              styles.openButton,
+              pressed && styles.pressedOpenButton,
+            ]}
+          >
+            <Text style={styles.openButtonLabel}>검색 관심도 보기</Text>
+          </Pressable>
+          <Text style={styles.articleMeta}>
+            제목 검색어 기준 · 현재 최근 7일 관심도 (기존 관측 주제와 별개)
+          </Text>
         </View>
       )}
 

@@ -7,6 +7,7 @@ import type { ColorToken } from "../../../shared/constants";
 import type { TrendCategoryCode, TrendCategoryItem, TrendListItem } from "../types/trend";
 import { TrendCategoryChips } from "./TrendCategoryChips";
 import { TrendSourceSection } from "./TrendSourceSection";
+import { getExploreKoreanGloss } from "../utils/explorePresentation";
 
 const THUMBNAIL_SIZE = 96;
 
@@ -87,6 +88,7 @@ export function TrendCard({
   const shouldShowThumbnail =
     thumbnailUrl !== null && failedThumbnailUrl !== thumbnailUrl;
   const fallback = selectCategoryThumbnail(trend.categories);
+  const koreanGloss = getExploreKoreanGloss(trend);
 
   return (
     <View style={styles.card}>
@@ -99,6 +101,10 @@ export function TrendCard({
           <Text numberOfLines={textLineLimits.itemTitle} style={styles.title}>
             {trend.title}
           </Text>
+
+          {koreanGloss !== null && (
+            <Text style={styles.summary}>한국어 참고: {koreanGloss}</Text>
+          )}
 
           {trend.summary !== null && (
             <Text numberOfLines={3} style={styles.summary}>
