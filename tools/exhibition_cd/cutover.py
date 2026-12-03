@@ -9,7 +9,7 @@ import re
 from pathlib import Path
 
 from contract import Hold
-from deployment_guard import deployment_lock, fresh_deployment
+from deployment_guard import deployment_lock, fresh_deployment, require_clear_journals
 from gate import stable
 from journal_contract import Entry, TERMINAL
 from journal_store import JournalStore
@@ -124,12 +124,12 @@ def apply(release, deployment_id, lock_path, directory, ops):
             raise Hold("CUTOVER_HOLD") from None
 
 
-def rollback(release, deployment_id, lock_path, directory, ops):
+def rollback(release, deployment_id, lock_path, directory, ops, *, completed=False):
     """Explicit recovery only. Unknown staging IDs need manual reconciliation.
 
     The adapter must confirm the authorized old image/configuration, database
-    and journal identity before any action. COMPLETED releases are not covered
-    by this interrupted-deployment recovery contract.
+    and journal identity before any action. Completed releases require explicit
+    mode and exact active/retained identity checks.
     """
     path = journal_path(directory, deployment_id)
     with deployment_lock(lock_path):
@@ -138,8 +138,10 @@ def rollback(release, deployment_id, lock_path, directory, ops):
         entry = store.read()
         require(entry.release_revision == release.revision and
                 entry.release_digest == release.manifest_digest, "JOURNAL_RELEASE_MISMATCH")
-        require(entry.phase not in TERMINAL and entry.phase != "ROLLBACK_INTENT",
+        require(entry.phase not in {"ROLLED_BACK", "ROLLBACK_INTENT"}
+                and (entry.phase == "COMPLETED") is completed,
                 "RECOVERY_REQUIRES_INVESTIGATION")
+        require_clear_journals(directory, lambda p: JournalStore(p).read(), recovering=path)
         require(entry.new_reader is not None and entry.new_auth is not None,
                 "STAGE_IDS_UNRESOLVED")
         old_ids = {"reader": entry.old_reader, "auth": entry.old_auth}
@@ -156,8 +158,11 @@ def rollback(release, deployment_id, lock_path, directory, ops):
                     "RECOVERY_OLD_RUNNING")
             require(not (candidate["Name"] == "/" + stage and candidate["State"]["Running"]),
                     "RECOVERY_STAGE_RUNNING")
+            if completed:
+                expect(ops, old_ids[role], retained, False)
+                expect(ops, new_ids[role], base, True)
             verify_equivalent(prior, candidate, release)
-        if entry.phase != "HOLD":
+        if entry.phase not in {"HOLD", "COMPLETED"}:
             entry = store.append(entry, "HOLD")
         entry = store.append(entry, "ROLLBACK_INTENT")
         try:

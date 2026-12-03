@@ -63,9 +63,10 @@ def collect(baseline, release):
             "deployment_ready": False, "deployment_authorized": False}
 
 
-def main():
+def main(argv=None):
     try:
-        require(__import__("sys").argv[1:] == [], "NO_EXTERNAL_ARGUMENTS")
+        require((__import__("sys").argv[1:] if argv is None else argv) == [],
+                "NO_EXTERNAL_ARGUMENTS")
         with deployment_lock(LOCK):
             baseline = records.baseline(records.read_record("baseline.json"))
             release = records.release_record(records.read_record("release.json"))

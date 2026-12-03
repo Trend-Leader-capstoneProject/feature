@@ -61,9 +61,11 @@ class Entry:
 
 def advance(entry, target, *, staged_ids=None):
     """Validate the next recorded event; never resume automatically after HOLD."""
-    if entry.phase in TERMINAL:
+    if entry.phase == "ROLLED_BACK":
         raise JournalHold("TERMINAL_STATE")
     allowed = {NEXT.get(entry.phase), "HOLD"}
+    if entry.phase == "COMPLETED":
+        allowed = {"ROLLBACK_INTENT"}
     if entry.phase == "HOLD":
         # A separate authorized recovery decision is required by the future caller.
         allowed = {"ROLLBACK_INTENT"}

@@ -25,7 +25,7 @@ def private_directory(path):
     return path
 
 
-def require_clear_journals(directory, read_journal):
+def require_clear_journals(directory, read_journal, *, recovering=None):
     """Call under the deployment lock, before a new deployment is initialized.
 
     A dedicated private directory contains only named deployment journals.
@@ -44,7 +44,7 @@ def require_clear_journals(directory, read_journal):
             entry = read_journal(path)
         except Exception:
             raise GuardHold("JOURNAL_UNREADABLE") from None
-        if entry.phase not in TERMINAL:
+        if entry.phase not in TERMINAL and path != recovering:
             raise GuardHold("INCOMPLETE_DEPLOYMENT")
 
 
