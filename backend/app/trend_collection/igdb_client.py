@@ -12,6 +12,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 from app.trend_collection.godot_release_collector import CollectionError, RateLimited
 from app.trend_collection.igdb_adapter import (
     GAME_FIELDS,
+    GAME_IMAGE_FIELDS,
     LIMIT,
     POPULARITY_QUERY,
     TYPE_QUERY,
@@ -28,12 +29,23 @@ MIN_INTERVAL = 0.5
 EXPIRY_MARGIN = 60
 VALIDATION_INTERVAL = 3600
 MAX_QUERIES = 3
+EXPLORE_MAX_QUERIES = 5
 MAX_ISSUES = 2
 MAX_REQUESTS = 8
 TOKEN_PATTERN = re.compile(r"[A-Za-z0-9._~+/-]+={0,2}")
 GAME_QUERY = re.compile(
     re.escape(f"fields {GAME_FIELDS}; where id = (")
     + r"([1-9][0-9]{0,19}(?:,[1-9][0-9]{0,19}){0,19})\); limit ([1-9][0-9]?);"
+)
+
+EXPLORE_GAME_QUERY = re.compile(
+    re.escape(f'fields {GAME_FIELDS}; where slug = "')
+    + r'[a-z0-9][a-z0-9-]{0,254}"; limit 2;'
+)
+
+IMAGE_GAME_QUERY = re.compile(
+    re.escape(f"fields {GAME_IMAGE_FIELDS}; where id = (")
+    + r"([1-9][0-9]{0,19})\); limit (1);"
 )
 
 
@@ -53,8 +65,12 @@ class _NoRedirect(HTTPRedirectHandler):
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
-def _validate_query(endpoint, body):
+def _validate_query(endpoint, body, *, include_cover=False, explore_only=False):
     if not isinstance(endpoint, str) or not isinstance(body, str):
+        raise IgdbClientError("IGDB_QUERY_NOT_ALLOWED")
+    if explore_only:
+        if endpoint == "games" and EXPLORE_GAME_QUERY.fullmatch(body):
+            return
         raise IgdbClientError("IGDB_QUERY_NOT_ALLOWED")
     if endpoint == "popularity_types" and body == TYPE_QUERY:
         return
@@ -62,6 +78,8 @@ def _validate_query(endpoint, body):
         return
     if endpoint == "games" and len(body) <= 2048:
         match = GAME_QUERY.fullmatch(body)
+        if match is None and include_cover:
+            match = IMAGE_GAME_QUERY.fullmatch(body)
         if match:
             ids = match[1].split(",")
             if len(ids) == len(set(ids)) == int(match[2]) <= LIMIT:
@@ -96,7 +114,11 @@ class IgdbClient:
     """
 
     def __init__(self, client_id, client_secret, *, opener=None,
-                 monotonic=time.monotonic, wall_clock=time.time, sleep=time.sleep):
+                 monotonic=time.monotonic, wall_clock=time.time, sleep=time.sleep,
+                 include_cover=False, explore_only=False):
+        if type(explore_only) is not bool or (explore_only and include_cover):
+            raise IgdbClientError("IGDB_QUERY_POLICY_INVALID")
+        self._explore_only = explore_only
         if (
             not isinstance(client_id, str)
             or not re.fullmatch(r"[A-Za-z0-9]{1,128}", client_id)
@@ -105,6 +127,7 @@ class IgdbClient:
             or any(not 33 <= ord(char) <= 126 for char in client_secret)
         ):
             raise IgdbClientError("IGDB_CREDENTIALS_INVALID")
+        self._include_cover = include_cover is True
         self._client_id = client_id
         self._client_secret = client_secret
         self._opener = (opener if opener is not None
@@ -233,18 +256,22 @@ class IgdbClient:
 
     def query(self, endpoint, body):
         """Adapter Query implementation; no retries except one rejected token."""
-        _validate_query(endpoint, body)
+        _validate_query(
+            endpoint, body, include_cover=self._include_cover,
+            explore_only=self._explore_only,
+        )
         with self._lock:
             if self._failed:
                 raise IgdbClientError("IGDB_CYCLE_BLOCKED")
-            if self._queries >= MAX_QUERIES:
+            maximum = EXPLORE_MAX_QUERIES if self._explore_only else MAX_QUERIES
+            if self._queries >= maximum:
                 raise IgdbClientError("IGDB_QUERY_BUDGET")
             self._queries += 1
             try:
                 try:
                     return self._query_once(endpoint, body)
                 except _Unauthorized:
-                    if self._retried:
+                    if self._explore_only or self._retried:
                         raise IgdbClientError("IGDB_UNAUTHORIZED") from None
                     self._retried = True
                     self._clear_token()

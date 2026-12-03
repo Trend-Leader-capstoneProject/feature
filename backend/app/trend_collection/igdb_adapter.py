@@ -15,6 +15,8 @@ from app.external_trends.normalizer import normalize_title
 SOURCE_ID = "igdb:visits"
 SCOPE = "IGDB_VISITS_FACTS_LINK_V1"
 DIVERSITY_SCOPE = "IGDB_VISITS_FACTS_LINK_DIVERSITY_V1"
+IMAGE_SCOPE = "IGDB_VISITS_FACTS_LINK_COVER_V1"
+DIVERSITY_IMAGE_SCOPE = "IGDB_VISITS_FACTS_LINK_DIVERSITY_COVER_V1"
 VISITS_ID = 1
 IGDB_ID = 121
 LIMIT = 20
@@ -30,7 +32,21 @@ GAME_FIELDS = (
     "age_ratings.organization.name,age_ratings.rating_category.rating,"
     "themes.name"
 )
+GAME_IMAGE_FIELDS = GAME_FIELDS + ",cover.image_id"
+COVER_PREFIX = "https://images.igdb.com/igdb/image/upload/t_cover_big/"
+COVER_ID = re.compile(r"[A-Za-z0-9]{1,64}")
+COVER_URL = re.compile(re.escape(COVER_PREFIX) + r"[A-Za-z0-9]{1,64}\.jpg")
 Query = Callable[[str, str], object]
+
+
+def cover_url(game: dict) -> str | None:
+    """Optional metadata only: never trust an upstream URL or fetch a binary."""
+    cover = game.get("cover")
+    image_id = cover.get("image_id") if type(cover) is dict else None
+    if isinstance(image_id, str) and COVER_ID.fullmatch(image_id):
+        return COVER_PREFIX + image_id + ".jpg"
+    return None
+
 
 # Explicit observed ID/name pairs. No classification from display names alone.
 PLATFORMS = {
@@ -211,11 +227,9 @@ def _named_ids(rows, known, reason):
     return sorted(result)
 
 
-def evaluate_game(popularity, game, *, diversity=False):
-    """Eligibility on already validated popularity evidence; no permission grant."""
-    if popularity.tied:
-        raise IgdbBlocked("UNCERTAIN_RANK")
-    if type(game) is not dict or _id(game.get("id")) != popularity.game_id:
+def validate_game_metadata(game, *, expected_id, diversity=False):
+    """Shared age-rating, theme, platform and identity gate; no popularity claim."""
+    if type(game) is not dict or _id(game.get("id")) != _id(expected_id):
         raise IgdbBlocked("GAME_ID_MISMATCH")
     kind = game.get("game_type")
     if type(kind) is not dict or kind.get("type") != "Main Game":
@@ -241,13 +255,24 @@ def evaluate_game(popularity, game, *, diversity=False):
     if normalized is None:
         raise IgdbBlocked("INVALID_TITLE_OR_URL")
     evidence = {
-        "popularity": asdict(popularity), "title": title, "url": url,
+        "title": title, "url": url,
         "game_type": "Main Game", "ratings": ratings,
         "themes": themes, "platforms": platforms,
     }
+    return child, normalized.normalized_title, evidence
+
+
+def evaluate_game(popularity, game, *, diversity=False):
+    """Eligibility on already validated popularity evidence; no permission grant."""
+    if popularity.tied:
+        raise IgdbBlocked("UNCERTAIN_RANK")
+    child, normalized, evidence = validate_game_metadata(
+        game, expected_id=popularity.game_id, diversity=diversity,
+    )
+    evidence = {"popularity": asdict(popularity), **evidence}
     return Candidate(
         popularity.game_id, popularity.rank, popularity.calculated_at,
-        title, normalized.normalized_title, child, url, _digest(evidence),
+        evidence["title"], normalized, child, evidence["url"], _digest(evidence),
     )
 
 
@@ -299,13 +324,14 @@ class IgdbReviewAdapter:
             "popularity_primitives", POPULARITY_QUERY,
         ), now)
 
-    def _games(self, ids):
+    def _games(self, ids, *, include_cover=False):
         ids = tuple(_id(value) for value in ids)
         if not 1 <= len(ids) <= LIMIT or len(set(ids)) != len(ids):
             raise IgdbBlocked("INVALID_GAME_REQUEST")
         joined = ",".join(map(str, ids))
+        fields = GAME_IMAGE_FIELDS if include_cover else GAME_FIELDS
         rows = _objects(self._query(
-            "games", f"fields {GAME_FIELDS}; where id = ({joined}); limit {len(ids)};",
+            "games", f"fields {fields}; where id = ({joined}); limit {len(ids)};",
         ), len(ids))
         result = {}
         for row in rows:
@@ -351,7 +377,7 @@ class IgdbReviewAdapter:
             eligible[index % len(eligible)], now, diversity=self._diversity,
         )
 
-    def verify_review(self, preview, now):
+    def verify_review(self, preview, now, *, include_cover=False):
         now = _utc(now)
         if type(preview) is not dict:
             raise IgdbBlocked("INVALID_PREVIEW")
@@ -366,7 +392,7 @@ class IgdbReviewAdapter:
         chosen = next((item for item in items if item.game_id == game_id), None)
         if chosen is None:
             raise IgdbBlocked("CANDIDATE_NOT_IN_TOP_LIST")
-        games = self._games((game_id,))
+        games = self._games((game_id,), include_cover=include_cover)
         if game_id not in games:
             raise IgdbBlocked("GAME_RESPONSE_MISMATCH")
         expected = build_preview(
@@ -379,4 +405,6 @@ class IgdbReviewAdapter:
             raise IgdbBlocked("PREVIEW_MISMATCH") from None
         if not matches:
             raise IgdbBlocked("PREVIEW_MISMATCH")
+        if include_cover:
+            return {**expected, "thumbnail_url": cover_url(games[game_id])}
         return expected

@@ -13,7 +13,7 @@ import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
@@ -23,10 +23,22 @@ from sqlalchemy.engine import URL, Connection
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.pool import NullPool
 
+from app.trend_collection.explore_followup_budget import (
+    APPROVAL_END,
+    FOLLOWUP_SCOPE,
+    FollowupBudget,
+    parse_budget,
+)
 from app.trend_collection.freshness_policy import validate_snapshot_freshness
-from app.trend_collection.godot_release_collector import CollectionError, RateLimited
+from app.trend_collection.godot_release_collector import (
+    REPO,
+    CollectionError,
+    RateLimited,
+)
 from app.trend_collection.igdb_adapter import (
+    DIVERSITY_IMAGE_SCOPE as IGDB_DIVERSITY_IMAGE_SCOPE,
     DIVERSITY_SCOPE as IGDB_DIVERSITY_SCOPE,
+    IMAGE_SCOPE as IGDB_IMAGE_SCOPE,
     SOURCE_ID as IGDB_SOURCE_ID,
     IgdbBlocked,
 )
@@ -40,6 +52,9 @@ from app.trend_collection.searchapi_discovery import SearchApiDiscoveryError
 from app.trend_collection.searchapi_interest import (
     InterestSnapshot,
     SearchInterestAdapter,
+    WikidataInterestAdapter,
+    WikidataRelatedInterestAdapter,
+    WikidataRelatedInterestSnapshot,
 )
 from app.trend_collection.searchapi_related_articles import (
     ArticleLinkRule,
@@ -48,14 +63,23 @@ from app.trend_collection.searchapi_related_articles import (
 from app.trend_collection.searchapi_supply_snapshot import AutomaticSearchApiAdapter
 from app.trend_collection.supply_adapter import (
     ADAPTERS,
+    GODOT_IMAGE_SCOPE,
     INTEREST_HYBRID_SCOPE,
     INTEREST_RELATED_SCOPE,
     INTEREST_SOURCE_ID,
+    INTEREST_WIKIDATA_RELATED_SCOPE,
+    INTEREST_WIKIDATA_SCOPE,
     SEARCHAPI_SOURCE_ID,
+    GodotAdapter,
     IgdbOperationalAdapter,
     SupplyBlocked,
     bind_snapshot,
     utc,
+)
+from app.trend_collection.wikidata_client import (
+    ExploreWikidataClient,
+    WikidataClient,
+    WikidataRateLimited,
 )
 from scripts.ap3_writer_journal import JournalBlocked, SyntheticJournal
 from scripts.ap3_writer_observation import check_table_grants
@@ -66,6 +90,8 @@ VERSION = "AUTO_V1"
 CONTROL = Path("/etc/trend-leader/auto-supply")
 JOURNAL_PATH = Path("/var/lib/trend-leader/auto-supply/journal.sqlite3")
 MAX_INPUT = 65536
+EXPLORE_SOURCE_ID = "searchapi-kr-explore"
+EXPLORE_SCOPE = "SEARCHAPI_KR_EXPLORE_TOPICS_V1"
 RIGHTS = {"access": "ALLOWED", "storage": "ALLOWED", "display": "ALLOWED",
           "ai_transfer": "DENIED"}
 
@@ -92,6 +118,8 @@ class ApprovedSource:
     scope: str
     rights_ref: str
     article_rules: tuple[ArticleLinkRule, ...] = ()
+    evidence_rights_ref: str | None = None
+    game_rights_ref: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,7 +144,9 @@ class ApprovedProfile:
     def related_articles_enabled(self):
         return any(
             source.source_id == INTEREST_SOURCE_ID
-            and source.scope == INTEREST_RELATED_SCOPE
+            and source.scope in {
+                INTEREST_RELATED_SCOPE, INTEREST_WIKIDATA_RELATED_SCOPE,
+            }
             for source in self.sources
         )
 
@@ -142,11 +172,19 @@ class ApprovedProfile:
             raise SupplyBlocked("APPROVAL_OUTSIDE_VALIDITY")
 
 
-def parse_profile(raw, now: datetime) -> ApprovedProfile:
+@dataclass(frozen=True, slots=True)
+class FollowupProfile(ApprovedProfile):
+    followup_budget: FollowupBudget
+
+
+def parse_profile(raw, now: datetime, *, explore=False) -> ApprovedProfile:
     """Schema/meaning check only. Trust comes from protected file + principal."""
     if type(raw) is not dict or raw.get("enabled") is not True:
         raise SupplyBlocked("OPERATION_DISABLED")
-    keys = set(ApprovedProfile.__dataclass_fields__)
+    # Only the explicit new Explore profile variant can carry a grant.
+    extended = explore and "followup_budget" in raw
+    profile_type = FollowupProfile if extended else ApprovedProfile
+    keys = set(profile_type.__dataclass_fields__)
     if set(raw) != keys | {"enabled", "profile_id", "policy_version"}:
         raise SupplyBlocked("APPROVAL_SCHEMA_MISMATCH")
     if raw["profile_id"] != PROFILE or raw["policy_version"] != VERSION:
@@ -154,15 +192,43 @@ def parse_profile(raw, now: datetime) -> ApprovedProfile:
     sources = raw["sources"]
     if type(sources) is not list or not 1 <= len(sources) <= len(ADAPTERS):
         raise SupplyBlocked("SOURCE_SCOPE_NOT_APPROVED")
+    if explore and len(sources) != 1:
+        raise SupplyBlocked("EXPLORE_EXCLUSIVE_SCOPE_REQUIRED")
     approved = []
     for entry in sources:
         if type(entry) is not dict:
             raise SupplyBlocked("SOURCE_SCOPE_NOT_APPROVED")
+        if explore:
+            if (set(entry) != {
+                    "source_id", "scope", "rights", "rights_ref",
+                    "evidence_rights_ref", "game_rights_ref",
+                } or entry["source_id"] != EXPLORE_SOURCE_ID
+                    or entry["scope"] != (
+                        FOLLOWUP_SCOPE if extended else EXPLORE_SCOPE
+                    )
+                    or entry["rights"] != RIGHTS):
+                raise SupplyBlocked("SOURCE_SCOPE_NOT_APPROVED")
+            approved.append(ApprovedSource(
+                EXPLORE_SOURCE_ID, entry["scope"], entry["rights_ref"],
+                evidence_rights_ref=entry["evidence_rights_ref"],
+                game_rights_ref=entry["game_rights_ref"],
+            ))
+            continue
         related = (
             entry.get("source_id") == INTEREST_SOURCE_ID
-            and entry.get("scope") == INTEREST_RELATED_SCOPE
+            and entry.get("scope") in {
+                INTEREST_RELATED_SCOPE, INTEREST_WIKIDATA_RELATED_SCOPE,
+            }
+        )
+        wikidata = (
+            entry.get("source_id") == INTEREST_SOURCE_ID
+            and entry.get("scope") in {
+                INTEREST_WIKIDATA_SCOPE, INTEREST_WIKIDATA_RELATED_SCOPE,
+            }
         )
         expected_keys = {"source_id", "scope", "rights", "rights_ref"}
+        if wikidata:
+            expected_keys.add("evidence_rights_ref")
         if related:
             expected_keys.add("article_rules")
         if set(entry) != expected_keys:
@@ -172,7 +238,11 @@ def parse_profile(raw, now: datetime) -> ApprovedProfile:
                 or (not related and entry["scope"] != ADAPTERS[source].scope
                     and (source, entry["scope"]) not in (
                         (INTEREST_SOURCE_ID, INTEREST_HYBRID_SCOPE),
+                        (INTEREST_SOURCE_ID, INTEREST_WIKIDATA_SCOPE),
                         (IGDB_SOURCE_ID, IGDB_DIVERSITY_SCOPE),
+                        (IGDB_SOURCE_ID, IGDB_IMAGE_SCOPE),
+                        (IGDB_SOURCE_ID, IGDB_DIVERSITY_IMAGE_SCOPE),
+                        (REPO, GODOT_IMAGE_SCOPE),
                     ))
                 or entry["rights"] != RIGHTS
                 or any(item.source_id == source for item in approved)):
@@ -181,12 +251,17 @@ def parse_profile(raw, now: datetime) -> ApprovedProfile:
             rules = parse_article_rules(entry["article_rules"]) if related else ()
         except ValueError:
             raise SupplyBlocked("ARTICLE_RULES_INVALID") from None
+        if wikidata and related and any(rule.allow_title for rule in rules):
+            raise SupplyBlocked("ARTICLE_TITLE_SCOPE_NOT_APPROVED")
         approved.append(ApprovedSource(
             source, entry["scope"], entry["rights_ref"], rules,
+            entry.get("evidence_rights_ref"),
         ))
     values = {key: raw[key] for key in keys}
     values["sources"] = tuple(approved)
-    profile = ApprovedProfile(**values)
+    if extended:
+        values["followup_budget"] = parse_budget(values["followup_budget"])
+    profile = profile_type(**values)
     if (profile.environment not in {"local", "lightsail"}
             or type(profile.port) is not int or profile.port not in {3306, 3309}
             or not isinstance(profile.database, str)
@@ -209,10 +284,28 @@ def parse_profile(raw, now: datetime) -> ApprovedProfile:
             or type(profile.journal_inode) is not int or profile.journal_inode <= 0):
         raise SupplyBlocked("JOURNAL_ANCHOR_INVALID")
     for value in (profile.approved_by, profile.g5_ref, profile.g6_ref,
-                  *(source.rights_ref for source in profile.sources)):
+                  *(source.rights_ref for source in profile.sources),
+                  *(source.evidence_rights_ref for source in profile.sources
+                    if source.scope in {
+                        INTEREST_WIKIDATA_SCOPE, INTEREST_WIKIDATA_RELATED_SCOPE,
+                    })):
         if (not isinstance(value, str) or not 1 <= len(value.strip()) <= 500
                 or value.strip().upper() in {"PASS", "TRUE", "ALLOWED", "TODO"}):
             raise SupplyBlocked("APPROVAL_EVIDENCE_MISSING")
+    if explore:
+        for value in (approved[0].evidence_rights_ref, approved[0].game_rights_ref):
+            if (not isinstance(value, str) or not 1 <= len(value.strip()) <= 500
+                    or value.strip().upper() in {"PASS", "TRUE", "ALLOWED", "TODO"}):
+                raise SupplyBlocked("APPROVAL_EVIDENCE_MISSING")
+        if utc(profile.valid_until) - utc(profile.approved_at) > timedelta(days=28):
+            raise SupplyBlocked("EXPLORE_APPROVAL_WINDOW_INVALID")
+        if extended and (
+            profile.environment != "lightsail"
+            or utc(profile.valid_until) > APPROVAL_END
+            or profile.followup_budget.wsl_not_before
+            >= utc(profile.valid_until).timestamp()
+        ):
+            raise SupplyBlocked("EXPLORE_FOLLOWUP_TARGET_OR_WINDOW_INVALID")
     profile.validate_time(now)
     return profile
 
@@ -245,9 +338,9 @@ def _bounded(stream):
     return data
 
 
-def _igdb_query(role: str):
+def _igdb_query(role: str, *, include_cover=False, explore_only=False):
     """Bind a fresh IGDB client to only the currently executing Linux role."""
-    if role not in {"collect", "write"}:
+    if role not in {"collect", "write"} or (include_cover and role != "write"):
         raise SupplyBlocked("IGDB_EXECUTION_ROLE_INVALID")
     # Administrator-provisioned files only; no .env, token cache or stdout.
     # Each file must be root-owned, 0640, with the executing role's group.
@@ -268,14 +361,19 @@ def _igdb_query(role: str):
     try:
         return IgdbClient(
             credentials["client_id"], credentials["client_secret"],
+            **({"include_cover": True} if include_cover else {}),
+            **({"explore_only": True} if explore_only else {}),
         ).query
     except IgdbClientError:
         raise SupplyBlocked("IGDB_CREDENTIALS_INVALID") from None
 
 
-def _searchapi_client(role: str = "collect"):
+def _searchapi_client(
+    role: str = "collect", *, trending_only=False, trending_then_news=False,
+    explore_root=None,
+):
     """Read only the current role's root-owned, group-readable key file."""
-    if role not in {"collect", "write"}:
+    if role not in {"collect", "write"} or (trending_then_news and role != "write"):
         raise SupplyBlocked("SEARCHAPI_EXECUTION_ROLE_INVALID")
     path = CONTROL / f"searchapi-{role}-credentials.json"
     try:
@@ -290,9 +388,32 @@ def _searchapi_client(role: str = "collect"):
     if type(credentials) is not dict or set(credentials) != {"api_key"}:
         raise SupplyBlocked("SEARCHAPI_CREDENTIALS_INVALID")
     try:
-        return SearchApiClient(credentials["api_key"])
+        return SearchApiClient(
+            credentials["api_key"],
+            **({"trending_only": True} if trending_only else {}),
+            **({"trending_then_news": True} if trending_then_news else {}),
+            **({"explore_root": explore_root} if explore_root is not None else {}),
+        )
     except SearchApiClientError:
         raise SupplyBlocked("SEARCHAPI_CREDENTIALS_INVALID") from None
+
+
+def _wikidata_client(role: str, *, explore=False):
+    if role not in {"collect", "write"}:
+        raise SupplyBlocked("WIKIDATA_EXECUTION_ROLE_INVALID")
+    try:
+        path = CONTROL / f"wikidata-{role}-contact.json"
+        with _root_file(path, secret=True) as stream:
+            info = os.fstat(stream.fileno())
+            if info.st_gid != os.getegid() or stat.S_IMODE(info.st_mode) != 0o640:
+                raise SupplyBlocked("WIKIDATA_CONTACT_SCOPE_INVALID")
+            config = _json(_bounded(stream))
+    except (FileNotFoundError, PermissionError):
+        raise SupplyBlocked("WIKIDATA_CONTACT_UNAVAILABLE") from None
+    if type(config) is not dict or set(config) != {"contact"}:
+        raise SupplyBlocked("WIKIDATA_CONTACT_INVALID")
+    client = ExploreWikidataClient if explore else WikidataClient
+    return client(config["contact"])
 
 
 def _interest_topics():
@@ -312,12 +433,37 @@ def _interest_topics():
 def _operational_adapter(source: ApprovedSource, role: str):
     """Static registry scope plus separately supplied principal-scoped secrets."""
     if source.source_id == IGDB_SOURCE_ID:
-        return IgdbOperationalAdapter(
-            _igdb_query(role), diversity=source.scope == IGDB_DIVERSITY_SCOPE,
-        )
+        diversity = source.scope in {IGDB_DIVERSITY_SCOPE, IGDB_DIVERSITY_IMAGE_SCOPE}
+        if role == "write" and source.scope in {
+            IGDB_IMAGE_SCOPE, IGDB_DIVERSITY_IMAGE_SCOPE,
+        }:
+            return IgdbOperationalAdapter(
+                _igdb_query(role, include_cover=True), diversity=diversity,
+                include_cover=True,
+            )
+        return IgdbOperationalAdapter(_igdb_query(role), diversity=diversity)
+    if (source.source_id == REPO and source.scope == GODOT_IMAGE_SCOPE
+            and role == "write"):
+        return GodotAdapter(include_icon=True)
     if source.source_id == INTEREST_SOURCE_ID:
         if role not in {"collect", "write"}:
             raise SupplyBlocked("SEARCHAPI_EXECUTION_ROLE_INVALID")
+        if source.scope in {INTEREST_WIKIDATA_SCOPE, INTEREST_WIKIDATA_RELATED_SCOPE}:
+            if not source.evidence_rights_ref:
+                raise SupplyBlocked("WIKIDATA_RIGHTS_UNAPPROVED")
+            combined = source.scope == INTEREST_WIKIDATA_RELATED_SCOPE
+            news = combined and role == "write" and bool(source.article_rules)
+            adapter_type = (
+                WikidataRelatedInterestAdapter if combined else WikidataInterestAdapter
+            )
+            client = (
+                _searchapi_client(role, trending_then_news=True) if news
+                else _searchapi_client(role, trending_only=True)
+            )
+            return adapter_type(
+                client, topics=_interest_topics(),
+                wikidata_client=_wikidata_client(role),
+            )
         return SearchInterestAdapter(
             _searchapi_client(role), topics=_interest_topics(),
             allow_missing_news_token=source.scope == INTEREST_RELATED_SCOPE,
@@ -334,7 +480,7 @@ def _operational_adapter(source: ApprovedSource, role: str):
 
 
 @contextmanager
-def approved_cycle(role: str) -> Iterator[ApprovedProfile]:
+def approved_cycle(role: str, *, explore=False) -> Iterator[ApprovedProfile]:
     """Single-host lock shared with the independent approval/revocation operator."""
     if sys.platform != "linux" or os.geteuid() == 0 or os.getuid() != os.geteuid():
         raise SupplyBlocked("PROTECTED_LINUX_PRINCIPAL_REQUIRED")
@@ -344,7 +490,7 @@ def approved_cycle(role: str) -> Iterator[ApprovedProfile]:
     # Administrator must keep this inode stable and use the same lock for changes.
     with _root_file(CONTROL / "control.lock") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        profile = _read_profile()
+        profile = _read_explore_profile() if explore else _read_profile()
         uid = profile.collector_uid if role == "collect" else profile.writer_uid
         if role not in {"collect", "write"} or os.geteuid() != uid:
             raise SupplyBlocked("EXECUTION_PRINCIPAL_MISMATCH")
@@ -354,6 +500,11 @@ def approved_cycle(role: str) -> Iterator[ApprovedProfile]:
 def _read_profile():
     with _root_file(CONTROL / "approval.json") as stream:
         return parse_profile(_json(_bounded(stream)), now_utc())
+
+
+def _read_explore_profile():
+    with _root_file(CONTROL / "approval.json") as stream:
+        return parse_profile(_json(_bounded(stream)), now_utc(), explore=True)
 
 
 def _assert_current(profile: ApprovedProfile, snapshot: PersistableSnapshot):
@@ -413,7 +564,7 @@ def _make_engine(profile: ApprovedProfile):
                                        "read_timeout": 30, "write_timeout": 30})
 
 
-def _verify_session(conn: Connection, profile: ApprovedProfile):
+def _verify_session(conn: Connection, profile: ApprovedProfile, *, explore=False):
     database, account, role, version = conn.exec_driver_sql(
         "SELECT DATABASE(), CURRENT_USER(), CURRENT_ROLE(), VERSION()"
     ).one()
@@ -424,6 +575,7 @@ def _verify_session(conn: Connection, profile: ApprovedProfile):
         conn.exec_driver_sql("SHOW GRANTS").scalars().all(),
         profile.database, profile.current_user,
         related_articles=profile.related_articles_enabled,
+        **({"explore": True} if explore else {}),
     )
     if conn.exec_driver_sql("SHOW GRANTS FOR PUBLIC").all():
         raise SupplyBlocked("PUBLIC_GRANTS_PRESENT")
@@ -564,8 +716,11 @@ def _write(
                     collected_at=utc(snapshot.observed_at_utc).replace(tzinfo=None),
                     summary=snapshot.summary, is_primary=True,
                     status="ACTIVE", platform=snapshot.platform,
+                    thumbnail_url=snapshot.thumbnail_url,
                 )
-                if type(snapshot) is InterestSnapshot and snapshot.related_articles:
+                if (type(snapshot) in (
+                    InterestSnapshot, WikidataRelatedInterestSnapshot,
+                ) and snapshot.related_articles):
                     stage = "RELATED_INSERT"
                     _insert_related_articles(conn, trend_id, snapshot)
                 stage = "PRECOMMIT_CHECK"
@@ -599,7 +754,9 @@ def run_writer(profile: ApprovedProfile, envelope: dict) -> dict:
     adapter = _operational_adapter(source, "write")
     news = None
     if (source.source_id == INTEREST_SOURCE_ID
-            and source.scope == INTEREST_RELATED_SCOPE):
+            and source.scope in {
+                INTEREST_RELATED_SCOPE, INTEREST_WIKIDATA_RELATED_SCOPE,
+            }):
         snapshot, news = adapter.verify_with_news(
             envelope["preview"], now_utc(), rules=source.article_rules,
         )
@@ -622,6 +779,7 @@ def run_writer(profile: ApprovedProfile, envelope: dict) -> dict:
 
 def collect_envelope(
     source: ApprovedSource, *, after_game_id=None, after_case_key=None,
+    opportunity=None,
 ) -> dict:
     """Collector-only output; no candidate is not a publication authorization."""
     if after_game_id is not None and (
@@ -632,21 +790,35 @@ def collect_envelope(
         raise SupplyBlocked("GAME_CURSOR_INVALID")
     hybrid = (
         source.source_id == INTEREST_SOURCE_ID
-        and source.scope == INTEREST_HYBRID_SCOPE
+        and source.scope in {
+            INTEREST_HYBRID_SCOPE, INTEREST_WIKIDATA_SCOPE,
+            INTEREST_WIKIDATA_RELATED_SCOPE,
+        }
     )
+    wikidata = hybrid and source.scope in {
+        INTEREST_WIKIDATA_SCOPE, INTEREST_WIKIDATA_RELATED_SCOPE,
+    }
+    if (wikidata and (type(opportunity) is not int or not 1 <= opportunity <= 10**18)
+            or not wikidata and opportunity is not None):
+        raise SupplyBlocked("INVALID_INTEREST_OPPORTUNITY")
     if after_case_key is not None and not hybrid:
         raise SupplyBlocked("INTEREST_CURSOR_INVALID")
     adapter = _operational_adapter(source, "collect")
     if source.source_id == IGDB_SOURCE_ID:
         preview = adapter.collect_preview(after_game_id=after_game_id)
+    elif wikidata:
+        preview = adapter.collect_preview(
+            after_case_key=after_case_key, opportunity=opportunity,
+        )
     elif hybrid:
         preview = adapter.collect_preview(after_case_key=after_case_key)
     else:
         preview = adapter.collect_preview()
     diagnostics = (
         {"diagnostics": adapter.diagnostics}
-        if hybrid or (source.source_id == IGDB_SOURCE_ID
-                      and source.scope == IGDB_DIVERSITY_SCOPE) else {}
+        if hybrid or (source.source_id == IGDB_SOURCE_ID and source.scope in {
+            IGDB_DIVERSITY_SCOPE, IGDB_DIVERSITY_IMAGE_SCOPE,
+        }) else {}
     )
     if preview is None:
         if source.source_id not in {
@@ -668,10 +840,11 @@ def main() -> int:
     parser.add_argument("--source-id")
     parser.add_argument("--after-game-id", type=int)
     parser.add_argument("--after-case-key")
+    parser.add_argument("--opportunity", type=int)
     args = parser.parse_args()
     if args.role == "write" and (
         args.source_id is not None or args.after_game_id is not None
-        or args.after_case_key is not None
+        or args.after_case_key is not None or args.opportunity is not None
     ):
         parser.error("source and cursor arguments are for collect only")
     try:
@@ -683,6 +856,8 @@ def main() -> int:
                     {"after_case_key": args.after_case_key}
                     if args.after_case_key is not None else {}
                 )
+                if args.opportunity is not None:
+                    cursor["opportunity"] = args.opportunity
                 result = collect_envelope(
                     source, after_game_id=args.after_game_id, **cursor,
                 )
@@ -690,6 +865,9 @@ def main() -> int:
                 print(json.dumps(result, ensure_ascii=False))
                 return 0
             result = run_writer(profile, envelope)
+    except WikidataRateLimited as exc:
+        result = {"status": "HOLD", "reason": str(exc),
+                  "retry_not_before": exc.retry_not_before}
     except RateLimited as exc:
         result = {"status": "HOLD", "reason": "RATE_LIMITED",
                   "retry_not_before": exc.retry_not_before}

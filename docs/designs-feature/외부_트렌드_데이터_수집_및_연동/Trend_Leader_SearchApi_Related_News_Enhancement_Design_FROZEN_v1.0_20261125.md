@@ -3,6 +3,10 @@
 > 2026-11-25 KST / PR #140 / DEC-01~07 사용자 일괄 승인. 설계 승인과 실제 운영 적용은 별개.
 > 기준: 실제 관심도 공급 COMMITTED (db39a7f), 기존 AP3C FROZEN DEC-12~13, SearchApi B v0.1 및 11-25 관심도 정책 결정. 본 문서가 관련 기사 참고자료 범위에서 기존 기사 필수 교차검증/2회 관심도 요청 계약을 대체한다. 기존 NewsSnapshot 사건 게시 경로는 HOLD 유지.
 
+> **2026-11-28 시연 운영 범위 결정:** Trend Leader는 상업 서비스가 아닌 기간 한정 비상업 대학 졸업작품 시연용이다. 이번 시연은 기존 시그널2 C+D-1(관심도 트렌드 + 관련 정보/뉴스 검색 링크 + 관측 출처)을 유지하고 D-2 직접 기사 저장/표시의 운영 활성화를 보류한다. DEC-01~07의 구현 계약·코드·테이블·기존 검증은 보존한다. 추가 언론사 조사·News 요청·Writer GRANT·운영 scope 전환은 이번 시연 범위에서 제외한다. 추후 활성화 시 기존 이용 근거 및 운영 승인 조건을 적용한다. 비상업 목적 자체를 포괄적 권리 승인으로 해석하지 않는다.
+
+> **2026-11-30 승인된 운영 범위 개정 (PR #142, B안):** 위 11/28 보류 결정은 아래 한정 결합 Scope에 대해서만 대체한다. 최대 28일 비영리 졸업작품 시연; 기존 Hybrid/Contextual + Wikidata 분류 및 독립 Writer 근거 확인을 유지한다. DEC-01의 SearchApi 최대 3회(Collector Trending 1, Writer Trending 1 및 선택 News 1)에 역할별 Wikidata 최대 1회씩 추가되어 해당 Cycle 외부 HTTP 최대 5회, AI/추가 재시도 0. Collector는 trending_only, Writer는 보호된 기사 규칙이 있을 때만 Trending 성공 후 News 1회 허용. `SEARCHAPI_KR_INTEREST_WIKIDATA_RELATED_V1` 전용 Snapshot/승인 profile에서 evidence_rights_ref와 article_rules 모두 필요; 관련 기사 제목은 항상 NULL. 기존 분류 근거/순번/cursor/identity/Journal, DEC-02~07의 기사 선택·fallback·트랜잭션·노출 계약 유지. 초기 OSEN의 두 host(/article/, publisher=OSEN, allow_title=false) 공개 원문 링크만 승인된 로컬 이용 범위이며 콘텐츠 복제/포괄 라이선스 허가가 아니다. CI #138 Backend 2272 PASS, 1 SKIP, 2 warnings; 사용자 WSL local/3309 적용 성공(11/30, a741879, Journal COMMITTED 4 보존, 최소 Writer GRANT, Timer 재개). 신규 기사/분류 근거/이미지 실제 공급 및 DB/API/Android 검증은 OPEN. 기존 NewsSnapshot HOLD, SearchApi 이미지 후순위, Lightsail 실제 운영 및 dev merge 별도 승인. 상세 근거와 실측은 Current Work 최신 기록 참조.
+
 ## 1. 기능 책임 및 불변조건
 - 주제 선정/게시 근거는 기존 Catalog + Collector/Writer 독립 Trending Now 관측. 관련 기사는 부가 탐색 자료이며 검색 상승의 인과관계, 검증된 사건, 사실 요약으로 주장하지 않는다.
 - Google Trends 관측 출처 및 원본 source identity/key/Journal/24h 노출 유지. 기사 조회 실패로 필수 관심도 검증을 우회하거나 DB 실패를 성공 처리하지 않는다.

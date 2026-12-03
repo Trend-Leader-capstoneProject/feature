@@ -11,6 +11,7 @@ import type {
     TrendRelatedArticle,
     TrendSourcePlatform,
 } from "../types/trend";
+import { getExploreCategory, getExploreInterestUrl } from "../utils/explorePresentation";
 
 
 export interface TrendSourceSectionProps {
@@ -126,6 +127,9 @@ export function TrendSourceSection({
 
   const interest =
     source.platform === "ETC" && source.source_url === INTEREST_SOURCE_URL;
+  const explore = getExploreCategory(source) !== null;
+  const observation = interest || explore;
+  const interestUrl = getExploreInterestUrl(source, topic);
   const igdb =
     source.platform === "ETC" &&
     /^https:\/\/www\.igdb\.com\/games\/[a-z0-9][a-z0-9-]{0,254}$/.test(
@@ -136,13 +140,14 @@ export function TrendSourceSection({
     /^https:\/\/github\.com\/godotengine\/godot-builds\/releases\/tag\/[0-9]+\.[0-9]+(?:\.[0-9]+)?-(?:stable|beta[0-9]+|rc[0-9]+|dev[0-9]+)$/.test(
       source.source_url,
     );
-  const platformLabel = interest ? "Google Trends" : igdb ? "IGDB"
+  const platformLabel = observation ? "Google Trends" : igdb ? "IGDB"
     : godot ? "GitHub" : getPlatformLabel(source.platform);
-  const sourceLabel = interest ? "관측 출처 보기" : "원문 보기";
+  const sourceLabel = observation ? "관측 출처 보기" : "원문 보기";
+  // Direct-article policy is still limited to legacy Trending Now sources.
   const articles = interest ? visibleArticles(relatedArticles) : [];
 
   let encodedTopic: string | null = null;
-  if (interest && topic?.trim()) {
+  if (observation && topic?.trim()) {
     try {
       encodedTopic = encodeURIComponent(topic.trim());
     } catch {
@@ -197,6 +202,25 @@ export function TrendSourceSection({
               <Text style={styles.openButtonLabel}>관련 뉴스 검색</Text>
             </Pressable>
           )}
+        </View>
+      )}
+
+      {interestUrl !== null && (
+        <View style={styles.sourceCopy}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="검색 관심도 보기"
+            onPress={() => onOpenSource(interestUrl)}
+            style={({ pressed }) => [
+              styles.openButton,
+              pressed && styles.pressedOpenButton,
+            ]}
+          >
+            <Text style={styles.openButtonLabel}>검색 관심도 보기</Text>
+          </Pressable>
+          <Text style={styles.articleMeta}>
+            제목 검색어 기준 · 현재 최근 7일 관심도 (기존 관측 주제와 별개)
+          </Text>
         </View>
       )}
 

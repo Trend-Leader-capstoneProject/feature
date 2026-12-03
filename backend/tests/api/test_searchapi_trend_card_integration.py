@@ -36,7 +36,12 @@ from app.trend_collection.searchapi_interest import (
     SOURCE_ID as INTEREST_SOURCE_ID,
     SOURCE_URL as INTEREST_URL,
     SearchInterestAdapter,
+    WikidataInterestAdapter,
+    WikidataInterestSnapshot,
+    WikidataRelatedInterestAdapter,
+    WikidataRelatedInterestSnapshot,
 )
+from app.trend_collection.searchapi_related_articles import ArticleLinkRule
 from app.trend_collection.searchapi_review_pipeline import SearchApiReviewCandidate
 from app.trend_collection.searchapi_supply_snapshot import (
     SCOPE,
@@ -45,9 +50,15 @@ from app.trend_collection.searchapi_supply_snapshot import (
     ReviewedNewsCase,
     SearchApiSnapshotBridge,
 )
-from app.trend_collection.supply_adapter import ADAPTERS, SupplyBlocked, bind_snapshot
+from app.trend_collection.supply_adapter import (
+    ADAPTERS,
+    INTEREST_WIKIDATA_RELATED_SCOPE,
+    INTEREST_WIKIDATA_SCOPE,
+    SupplyBlocked,
+    bind_snapshot,
+)
 from scripts.ap3_writer_transaction import _category_id, insert_trend_item
-from scripts.run_auto_supply import inspect_snapshot
+from scripts.run_auto_supply import _insert_related_articles, inspect_snapshot
 
 pytestmark = pytest.mark.integration
 
@@ -375,12 +386,15 @@ def test_reviewed_news_rejects_tampered_preview_and_missing_scope():
         )
 
 
+@pytest.mark.parametrize(
+    "wikidata,combined", [(False, False), (True, False), (True, True)],
+)
 def test_interest_card_and_expiry_use_existing_api_and_writer(
-    client: TestClient, db_session: Session,
+    client: TestClient, db_session: Session, wikidata: bool, combined: bool,
 ):
     now = datetime.now(timezone.utc).replace(microsecond=0)
-    topic = "관심도 검증용 작품"
-    topics = {topic: ("ENTERTAINMENT", "드라마")}
+    topic = "욕망의 덫" if wikidata else "관심도 검증용 작품"
+    topics = {} if wikidata else {topic: ("ENTERTAINMENT", "드라마")}
     collector, writer = Mock(), Mock()
     for upstream in (collector, writer):
         upstream.trending_now.return_value = {
@@ -394,15 +408,72 @@ def test_interest_card_and_expiry_use_existing_api_and_writer(
                 "news_token": "fixture-token", "categories": ["entertainment"],
             }],
         }
-    preview = SearchInterestAdapter(
-        collector, topics=topics, clock=lambda: now,
-    ).collect_preview()
-    assert preview is not None
-    row = SearchInterestAdapter(writer, topics=topics).verify(preview, now)
+    rules = (ArticleLinkRule("a.example.com", "/article/", "A", "fixture-rights"),)
+    if wikidata:
+        # Reconstructed preflight facts, not a live provider response.
+        wiki_clients = [Mock(), Mock()]
+        for upstream in wiki_clients:
+            upstream.get_entity.return_value = {"entities": {"Q140423087": {
+                "id": "Q140423087", "type": "item",
+                "sitelinks": {"kowiki": {"site": "kowiki", "title": topic}},
+                "claims": {"P31": [{
+                    "rank": "normal", "mainsnak": {
+                        "property": "P31", "datatype": "wikibase-item",
+                        "snaktype": "value", "datavalue": {
+                            "type": "wikibase-entityid", "value": {
+                                "entity-type": "item", "id": "Q5398426",
+                            },
+                        },
+                    },
+                }]},
+            }}}
+        adapter_type = (
+            WikidataRelatedInterestAdapter if combined else WikidataInterestAdapter
+        )
+        preview = adapter_type(
+            collector, topics=topics, clock=lambda: now,
+            wikidata_client=wiki_clients[0],
+        ).collect_preview(opportunity=1)
+        assert preview is not None
+        adapter = adapter_type(writer, topics=topics, wikidata_client=wiki_clients[1])
+        if combined:
+            writer.trending_now.return_value["trends"][0]["news_token"] = "writer-token"
+            writer.related_news.return_value = {
+                "search_parameters": {
+                    "engine": "google_trends_trending_now_news",
+                    "news_token": "writer-token",
+                },
+                "news": [{
+                    "title": topic + " 소식", "link": "https://a.example.com/article/1",
+                    "source": "A", "iso_date": (now - timedelta(hours=2)).isoformat(),
+                }],
+            }
+            row, news = adapter.verify_with_news(preview, now, rules=rules)
+            assert type(row) is WikidataRelatedInterestSnapshot
+            assert news.status == "AVAILABLE"
+            writer.related_news.assert_called_once_with("writer-token")
+        else:
+            row = adapter.verify(preview, now)
+            assert type(row) is WikidataInterestSnapshot
+        collector.related_news.assert_not_called()
+        assert row.classification_evidence is not None
+        for upstream in wiki_clients:
+            upstream.get_entity.assert_called_once_with(topic)
+    else:
+        preview = SearchInterestAdapter(
+            collector, topics=topics, clock=lambda: now,
+        ).collect_preview()
+        assert preview is not None
+        row = SearchInterestAdapter(writer, topics=topics).verify(preview, now)
     row = bind_snapshot(row, policy="AUTO_V1", target="isolated-test")
     profile = SimpleNamespace(
         source=lambda source_id: SimpleNamespace(
-            scope=INTEREST_SCOPE if source_id == INTEREST_SOURCE_ID else "WRONG",
+            scope=(
+                INTEREST_WIKIDATA_RELATED_SCOPE if combined
+                else INTEREST_WIKIDATA_SCOPE if wikidata else INTEREST_SCOPE
+            ) if source_id == INTEREST_SOURCE_ID else "WRONG",
+            evidence_rights_ref="fixture-only-cc0" if wikidata else None,
+            article_rules=rules if combined else (),
         ),
     )
     validate_snapshot_freshness(profile, row, now)
@@ -413,8 +484,8 @@ def test_interest_card_and_expiry_use_existing_api_and_writer(
     db_session.add(parent)
     db_session.flush()
     child = Category(
-        category_code=None, category_name="드라마", sort_order=1,
-        is_active=True, parent_id=parent.category_id,
+        category_code=None, category_name="기타" if wikidata else "드라마",
+        sort_order=1, is_active=True, parent_id=parent.category_id,
     )
     db_session.add(child)
     db_session.flush()
@@ -428,6 +499,8 @@ def test_interest_card_and_expiry_use_existing_api_and_writer(
         collected_at=now.replace(tzinfo=None), summary=row.summary,
         is_primary=True, status="ACTIVE", platform="ETC",
     )
+    if combined:
+        _insert_related_articles(conn, trend_id, row)
     assert inspect_snapshot(conn, row) == "SKIP_EXISTING_RELEASE"
     response = client.get("/api/trends", params={"category_id": child.category_id})
     assert response.status_code == 200, response.text
@@ -439,6 +512,11 @@ def test_interest_card_and_expiry_use_existing_api_and_writer(
     assert card["summary"] == row.summary
     assert card["latest_source"]["source_url"] == INTEREST_URL
     assert card["thumbnail_url"] is None
+    assert len(card["related_articles"]) == int(combined)
+    if combined:
+        assert card["related_articles"][0]["url"] == "https://a.example.com/article/1"
+        assert card["related_articles"][0]["publisher"] == "A"
+        assert card["related_articles"][0]["title"] is None
     for offset, visible in [
         (timedelta(hours=24, seconds=-1), True),
         (timedelta(hours=24), False),

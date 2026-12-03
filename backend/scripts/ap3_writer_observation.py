@@ -58,9 +58,11 @@ def check_direct_grants(
 
 def check_table_grants(
     grants: Iterable[str], database: str, current_user: str, *,
-    related_articles: bool = False,
+    related_articles: bool = False, explore: bool = False,
 ) -> None:
     """Exact direct-grant grammar, shared by explicitly bound writer profiles."""
+    if explore and related_articles:
+        raise IsolationError("GRANT_PROFILE_MISMATCH")
     user, _, host = current_user.partition("@")
     # MariaDB can render the same account with backticks or single quotes.
     principal = "(?:" + "|".join(
@@ -72,10 +74,11 @@ def check_table_grants(
         + r"(?: IDENTIFIED BY PASSWORD '\*[0-9A-Fa-f]{40}')?"
     )
     table_grant = re.compile(
-        r"GRANT ([A-Z, ]+) ON `" + re.escape(database)
+        r"GRANT ([A-Z, `a-z_()]+) ON `" + re.escape(database)
         + r"`\.`([a-z_]+)` TO " + principal
     )
     observed: dict[str, frozenset[str]] = {}
+    column_updates: dict[str, frozenset[str]] = {}
     usage_seen = False
     for grant in grants:
         if not isinstance(grant, str):
@@ -88,15 +91,36 @@ def check_table_grants(
         match = table_grant.fullmatch(grant)
         if match is None:
             raise IsolationError("GRANT_SCOPE_OR_FORMAT_UNRECOGNIZED")
-        privileges = tuple(p.strip() for p in match[1].split(","))
-        table = match[2]
+        raw, table = match[1], match[2]
+        if explore:
+            matches = list(re.finditer(r"UPDATE \(([^()]*)\)", raw))
+            if len(matches) > 1:
+                raise IsolationError("GRANT_SCOPE_OR_FORMAT_UNRECOGNIZED")
+            if matches:
+                part = matches[0]
+                columns = tuple(value.strip() for value in part[1].split(","))
+                if any(not re.fullmatch(r"(?:[a-z_]+|\x60[a-z_]+\x60)", c)
+                       for c in columns):
+                    raise IsolationError("GRANT_SCOPE_OR_FORMAT_UNRECOGNIZED")
+                columns = tuple(c.strip("\x60") for c in columns)
+                if len(set(columns)) != len(columns):
+                    raise IsolationError("GRANT_DUPLICATE")
+                column_updates[table] = frozenset(columns)
+                raw = raw[:part.start()] + "COLUMN_UPDATE" + raw[part.end():]
+        privileges = tuple(p.strip() for p in raw.split(","))
+        if "COLUMN_UPDATE" in privileges and table in column_updates:
+            privileges = tuple(p for p in privileges if p != "COLUMN_UPDATE")
         if table in observed or len(privileges) != len(set(privileges)):
             raise IsolationError("GRANT_DUPLICATE")
         observed[table] = frozenset(privileges)
     expected = dict(TABLE_PRIVILEGES)
     if related_articles:
         expected["trend_related_articles"] = frozenset({"SELECT", "INSERT"})
-    if not usage_seen or observed != expected:
+    expected_updates = {
+        "trends": frozenset({"last_collected_at", "summary"}),
+        "trend_sources": frozenset({"collected_at"}),
+    } if explore else {}
+    if not usage_seen or observed != expected or column_updates != expected_updates:
         raise IsolationError("GRANT_PROFILE_MISMATCH")
 
 

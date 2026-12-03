@@ -10,6 +10,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 from app.trend_collection.godot_release_collector import RateLimited
 from app.trend_collection.rate_limit import retry_deadline
 from app.trend_collection.searchapi_discovery import official_search_query
+from app.trend_collection.searchapi_explore import parameters
 
 ENDPOINT = "https://www.searchapi.io/api/v1/search"
 TIMEOUT = 10
@@ -43,7 +44,19 @@ def _reject_constant(_):
 class SearchApiClient:
     """Caller injects a role-scoped key; this client cannot authorize publication."""
 
-    def __init__(self, api_key: str, *, opener=None, wall_clock=None):
+    def __init__(
+        self, api_key: str, *, opener=None, wall_clock=None,
+        trending_only: bool = False, trending_then_news: bool = False,
+        explore_root: str | None = None,
+    ):
+        if (type(trending_only) is not bool or type(trending_then_news) is not bool
+                or trending_only and trending_then_news
+                or explore_root is not None and (trending_only or trending_then_news)):
+            raise SearchApiClientError("SEARCHAPI_REQUEST_POLICY_INVALID")
+        self._explore = None if explore_root is None else parameters(explore_root)
+        self._trending_only = trending_only
+        self._trending_then_news = trending_then_news
+        self._trending_succeeded = False
         if (not isinstance(api_key, str) or not 1 <= len(api_key) <= 512
                 or any(not 33 <= ord(char) <= 126 for char in api_key)):
             raise SearchApiClientError("SEARCHAPI_KEY_INVALID")
@@ -58,7 +71,27 @@ class SearchApiClient:
         self._calls = 0
 
     def _get(self, *, engine: str, **params) -> dict:
-        if self._calls >= MAX_CALLS:
+        if self._explore is not None:
+            if {"engine": engine, **params} != self._explore:
+                raise SearchApiClientError("SEARCHAPI_ENGINE_NOT_ALLOWED")
+            if self._calls:
+                raise SearchApiClientError("SEARCHAPI_REQUEST_BUDGET")
+        elif engine == "google_trends":
+            raise SearchApiClientError("SEARCHAPI_ENGINE_NOT_ALLOWED")
+        if self._trending_only and engine != "google_trends_trending_now":
+            raise SearchApiClientError("SEARCHAPI_ENGINE_NOT_ALLOWED")
+        if self._trending_then_news:
+            if self._calls >= 2:
+                raise SearchApiClientError("SEARCHAPI_REQUEST_BUDGET")
+            expected = (
+                "google_trends_trending_now" if self._calls == 0
+                else "google_trends_trending_now_news"
+            )
+            if engine != expected or (
+                self._calls == 1 and not self._trending_succeeded
+            ):
+                raise SearchApiClientError("SEARCHAPI_ENGINE_NOT_ALLOWED")
+        elif self._calls >= (1 if self._trending_only else MAX_CALLS):
             raise SearchApiClientError("SEARCHAPI_REQUEST_BUDGET")
         self._calls += 1
         query = urlencode({"engine": engine, **params})
@@ -69,7 +102,8 @@ class SearchApiClient:
             method="GET",
         )
         try:
-            with self._opener.open(request, timeout=TIMEOUT) as response:
+            timeout = 60 if self._explore is not None else TIMEOUT
+            with self._opener.open(request, timeout=timeout) as response:
                 if response.status != 200:
                     raise SearchApiClientError("SEARCHAPI_UNEXPECTED_STATUS")
                 raw = response.read(MAX_BYTES + 1)
@@ -98,7 +132,15 @@ class SearchApiClient:
         metadata = payload.get("search_metadata")
         if not isinstance(metadata, dict) or metadata.get("status") != "Success":
             raise SearchApiClientError("SEARCHAPI_UNCONFIRMED_RESPONSE")
+        if self._trending_then_news and engine == "google_trends_trending_now":
+            self._trending_succeeded = True
         return payload
+
+    def explore_topics(self) -> dict:
+        """One fixed category, one request; never use legacy transport modes."""
+        if self._explore is None:
+            raise SearchApiClientError("SEARCHAPI_ENGINE_NOT_ALLOWED")
+        return self._get(**self._explore)
 
     def trending_now(self) -> dict:
         return self._get(engine="google_trends_trending_now",

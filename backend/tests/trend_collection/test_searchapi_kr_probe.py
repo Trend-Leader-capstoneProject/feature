@@ -12,6 +12,7 @@ from app.trend_collection.searchapi_discovery import (
 )
 from scripts.probe_searchapi_kr import (
     choose_news_leads,
+    collect_classification_audit,
     collect_content_report,
     collect_official_report,
     collect_report,
@@ -248,3 +249,50 @@ def test_content_discovery_rejects_wrong_query_mode():
     client = _official_client()
     with pytest.raises(SearchApiDiscoveryError, match="WRONG_OFFICIAL_SCOPE"):
         collect_content_report(client, topic="작품2")
+
+def test_classification_audit_uses_one_request_and_separates_ended_records():
+    client = _official_client()
+    active = {
+        "query": "작품2", "start_date": "2026-11-22T11:00:00Z",
+        "is_active": True, "categories": ["entertainment"],
+        "news_token": "private-token",
+    }
+    ended = {
+        **active, "end_date": "2026-11-22T11:30:00Z",
+    }
+    ended.pop("is_active")
+    client.trending_now.return_value["trends"] = [
+        active, ended, {**active, "query": "영화"},
+        {**active, "query": "사생활 논란"},
+        {**active, "categories": []},
+        {**active, "start_date": "invalid"},
+        {**active, "query": None},
+        {**active, "is_active": None},
+        None,
+    ]
+    report = collect_classification_audit(client, now=NOW)
+    assert report["requests_executed"] == 1
+    assert report["publication_authorization"] == "NONE"
+    assert report["catalog_evaluated"] is False
+    assert report["parser_counts"]["INVALID_RECORD"] == 5
+    assert report["parser_counts"]["INACTIVE_TREND"] == 1
+    assert report["invalid_record_first_reason"] == {
+        "INVALID_CATEGORIES": 1,
+        "INVALID_START_DATE": 1, "INVALID_QUERY": 1,
+        "STATE_MISSING_OR_INVALID": 1, "NOT_OBJECT": 1,
+    }
+    assert report["rule_only_counts"] == {
+        "NO_MATCHING_RULE": 1, "RULE_EXACT": 1,
+        "TOPIC_ELIGIBILITY_UNCONFIRMED": 1,
+    }
+    assert [row["query"] for row in report["local_review_only"]] == [
+        "작품2", "영화",
+    ]
+    assert [row["rule_only_method"] for row in report["local_review_only"]] == [
+        "NEEDS_EVIDENCE", "RULE_EXACT",
+    ]
+    assert "private-token" not in str(report)
+    assert "사생활 논란" not in str(report)
+    client.trending_now.assert_called_once_with()
+    client.related_news.assert_not_called()
+    client.official_search.assert_not_called()

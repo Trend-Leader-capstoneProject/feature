@@ -2,6 +2,7 @@
 
 import json
 from unittest.mock import Mock
+from urllib.error import URLError
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -29,11 +30,13 @@ class FakeResponse:
         return self.payload[:limit]
 
 
-def _client():
+def _client(*, trending_only=False):
     opener = Mock()
     opener.open.return_value = FakeResponse({"search_metadata": {"status": "Success"},
                                              "trends": []})
-    return SearchApiClient("not-a-real-key", opener=opener), opener
+    return SearchApiClient(
+        "not-a-real-key", opener=opener, trending_only=trending_only,
+    ), opener
 
 
 def test_fixed_host_and_bearer_header_only():
@@ -107,3 +110,66 @@ def test_content_search_uses_broader_literal_and_one_request():
         "gl": ["kr"], "hl": ["ko"],
     }
     assert opener.open.call_count == 1
+
+
+def test_trending_only_rejects_other_engines_before_io():
+    client, opener = _client(trending_only=True)
+    with pytest.raises(SearchApiClientError, match="SEARCHAPI_ENGINE_NOT_ALLOWED"):
+        client.related_news("abc")
+    with pytest.raises(SearchApiClientError, match="SEARCHAPI_ENGINE_NOT_ALLOWED"):
+        client.official_search("작품")
+    opener.open.assert_not_called()
+    client.trending_now()
+    with pytest.raises(SearchApiClientError, match="SEARCHAPI_REQUEST_BUDGET"):
+        client.trending_now()
+    opener.open.assert_called_once()
+
+
+def test_trending_only_failed_request_consumes_budget():
+    client, opener = _client(trending_only=True)
+    opener.open.side_effect = URLError("offline")
+    with pytest.raises(SearchApiClientError, match="SEARCHAPI_NETWORK_ERROR"):
+        client.trending_now()
+    with pytest.raises(SearchApiClientError, match="SEARCHAPI_REQUEST_BUDGET"):
+        client.trending_now()
+    opener.open.assert_called_once()
+
+
+@pytest.mark.parametrize("value", [None, 0, 1, "true"])
+def test_trending_only_requires_boolean_policy(value):
+    with pytest.raises(SearchApiClientError, match="SEARCHAPI_REQUEST_POLICY_INVALID"):
+        SearchApiClient("not-a-real-key", trending_only=value)
+
+
+def test_combined_writer_only_allows_successful_trending_then_one_news():
+    opener = Mock(return_value=None)
+    opener.open.return_value = FakeResponse({"search_metadata": {"status": "Success"}})
+    client = SearchApiClient("fixture-key", opener=opener, trending_then_news=True)
+    with pytest.raises(SearchApiClientError, match="SEARCHAPI_ENGINE_NOT_ALLOWED"):
+        client.related_news("abc")
+    client.trending_now()
+    with pytest.raises(SearchApiClientError, match="SEARCHAPI_ENGINE_NOT_ALLOWED"):
+        client.trending_now()
+    with pytest.raises(SearchApiClientError, match="SEARCHAPI_ENGINE_NOT_ALLOWED"):
+        client.official_search("작품2")
+    client.related_news("abc")
+    with pytest.raises(SearchApiClientError, match="SEARCHAPI_REQUEST_BUDGET"):
+        client.related_news("abc")
+    assert opener.open.call_count == 2
+
+
+def test_combined_writer_failed_trending_does_not_authorize_news():
+    opener = Mock()
+    opener.open.side_effect = URLError("fixture")
+    client = SearchApiClient("fixture-key", opener=opener, trending_then_news=True)
+    with pytest.raises(SearchApiClientError, match="SEARCHAPI_NETWORK_ERROR"):
+        client.trending_now()
+    with pytest.raises(SearchApiClientError, match="SEARCHAPI_ENGINE_NOT_ALLOWED"):
+        client.related_news("abc")
+    assert opener.open.call_count == 1
+
+
+@pytest.mark.parametrize("value", [None, 1, "true"])
+def test_combined_client_requires_boolean_policy(value):
+    with pytest.raises(SearchApiClientError, match="SEARCHAPI_REQUEST_POLICY_INVALID"):
+        SearchApiClient("fixture-key", trending_then_news=value)

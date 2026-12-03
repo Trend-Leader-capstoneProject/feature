@@ -1,12 +1,18 @@
 """Operational connection tests; no live HTTP or MariaDB credentials."""
 
 import json
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 from unittest.mock import MagicMock, Mock
+from uuid import uuid4
 
 import pytest
+from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session
 
+from app.trend_collection.freshness_policy import validate_snapshot_freshness
 from app.trend_collection.godot_release_collector import (
     RELEASES,
     REPO,
@@ -15,6 +21,8 @@ from app.trend_collection.godot_release_collector import (
 )
 from app.trend_collection.rule_first_preview import build_rule_first_preview
 from app.trend_collection.supply_adapter import (
+    GODOT_ICON_URL,
+    GODOT_IMAGE_SCOPE,
     GodotAdapter,
     SupplyBlocked,
     bind_snapshot,
@@ -372,3 +380,245 @@ def test_new_adapter_does_not_change_writer(monkeypatch):
     assert writer.call_args.args[2] is journal_factory.return_value
     with pytest.raises(SupplyBlocked):
         approved.source(None)
+
+
+def test_godot_icon_is_source_scoped_and_written_in_same_transaction(monkeypatch):
+    raw = profile_data()
+    raw["sources"][0]["scope"] = GODOT_IMAGE_SCOPE
+    approved = supply.parse_profile(raw, NOW)
+    source = approved.source(REPO)
+    assert supply._operational_adapter(source, "collect") is supply.ADAPTERS[REPO]
+    assert isinstance(supply._operational_adapter(source, "write"), GodotAdapter)
+    verified = GodotAdapter(lambda _: RAW, include_icon=True).verify(candidate(), NOW)
+    item = bind_snapshot(verified, policy=supply.VERSION, target=approved.target)
+    assert item.thumbnail_url == GODOT_ICON_URL
+    assert item.content_digest != snapshot().content_digest
+    validate_snapshot_freshness(approved, item, NOW)
+    with pytest.raises(SupplyBlocked, match="THUMBNAIL_SCOPE_NOT_APPROVED"):
+        validate_snapshot_freshness(profile(), item, NOW)
+    with pytest.raises(SupplyBlocked, match="THUMBNAIL_SNAPSHOT_INVALID"):
+        validate_snapshot_freshness(
+            approved, replace(item, thumbnail_url="https://example.invalid/x"), NOW,
+        )
+    conn, journal, insert = _mock_writer(monkeypatch)
+    assert supply._write(approved, item, journal) == "COMMITTED"
+    assert insert.call_args.kwargs["thumbnail_url"] == GODOT_ICON_URL
+    conn.commit.assert_called_once()
+    assert journal.finish.call_args.args[-1] == "COMMITTED"
+
+
+def test_image_scope_does_not_update_existing_trend(monkeypatch):
+    raw = profile_data()
+    raw["sources"][0]["scope"] = GODOT_IMAGE_SCOPE
+    approved = supply.parse_profile(raw, NOW)
+    item = replace(snapshot(), thumbnail_url=GODOT_ICON_URL)
+    conn, journal, insert = _mock_writer(monkeypatch, duplicate="SKIP_EXISTING_RELEASE")
+    assert supply._write(approved, item, journal) == "SKIP_EXISTING_RELEASE"
+    insert.assert_not_called()
+    journal.claim.assert_not_called()
+    conn.commit.assert_not_called()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("thumbnail", [None, GODOT_ICON_URL])
+def test_thumbnail_dml_in_isolated_mariadb(db_session: Session, thumbnail):
+    """Shared INSERT persists the optional URL; fixture owns rollback."""
+    key = uuid4().hex
+    conn = db_session.connection()
+    root_id = conn.execute(text(
+        "SELECT category_id FROM categories WHERE category_code = 'IT_DIGITAL'"
+    )).scalar_one_or_none()
+    if root_id is None:
+        root_id = conn.execute(text(
+            "INSERT INTO categories "
+            "(category_code, category_name, sort_order, is_active) "
+            "VALUES ('IT_DIGITAL', :name, 0, 1)"
+        ), {"name": f"Thumbnail root {key}"}).lastrowid
+    category_id = conn.execute(text(
+        "INSERT INTO categories (category_name, parent_id, sort_order, is_active) "
+        "VALUES (:name, :parent, 0, 1)"
+    ), {"name": f"Thumbnail fixture {key}", "parent": root_id}).lastrowid
+    item = replace(
+        snapshot(), title=f"Thumbnail fixture {key}", normalized_title=key,
+        external_id=f"fixture-thumbnail:{key}",
+        source_key=sha256(f"ETC:fixture-thumbnail:{key}".encode()).hexdigest(),
+        thumbnail_url=thumbnail,
+    )
+    trend_id = supply.insert_trend_item(
+        conn, item, category_id=category_id, collected_at=NOW.replace(tzinfo=None),
+        summary=item.summary, is_primary=True, status="ACTIVE", platform="ETC",
+        thumbnail_url=thumbnail,
+    )
+    assert conn.execute(text(
+        "SELECT thumbnail_url FROM trends WHERE trend_id = :id"
+    ), {"id": trend_id}).scalar_one() == thumbnail
+    assert conn.execute(text(
+        "SELECT count(*) FROM trend_sources WHERE trend_id = :id"
+    ), {"id": trend_id}).scalar_one() == 1
+    assert conn.execute(text(
+        "SELECT count(*) FROM trend_category_map WHERE trend_id = :id"
+    ), {"id": trend_id}).scalar_one() == 1
+
+
+def wikidata_profile_data():
+    raw = profile_data()
+    raw["sources"] = [{
+        "source_id": supply.INTEREST_SOURCE_ID,
+        "scope": supply.INTEREST_WIKIDATA_SCOPE,
+        "rights": dict(supply.RIGHTS),
+        "rights_ref": "test-searchapi-rights",
+        "evidence_rights_ref": "test-wikidata-cc0-rights",
+    }]
+    return raw
+
+
+@pytest.mark.parametrize("reference", [None, "", "TODO", 1])
+def test_wikidata_approval_requires_evidence_rights(reference):
+    raw = wikidata_profile_data()
+    raw["sources"][0]["evidence_rights_ref"] = reference
+    with pytest.raises(SupplyBlocked, match="APPROVAL_EVIDENCE_MISSING"):
+        supply.parse_profile(raw, NOW)
+
+
+def test_wikidata_approval_requires_separate_reference_and_scope():
+    raw = wikidata_profile_data()
+    raw["sources"][0].pop("evidence_rights_ref")
+    with pytest.raises(SupplyBlocked, match="SOURCE_SCOPE_NOT_APPROVED"):
+        supply.parse_profile(raw, NOW)
+    raw = wikidata_profile_data()
+    raw["sources"][0]["scope"] = supply.INTEREST_HYBRID_SCOPE
+    with pytest.raises(SupplyBlocked, match="SOURCE_SCOPE_NOT_APPROVED"):
+        supply.parse_profile(raw, NOW)
+
+
+def _wikidata_roles(monkeypatch, query="욕망의 덫"):
+    search = [Mock(), Mock()]
+    knowledge = [Mock(), Mock()]
+    for client in search:
+        client.trending_now.return_value = {
+            "search_parameters": {
+                "engine": "google_trends_trending_now", "geo": "KR",
+                "time": "past_24_hours",
+            },
+            "trends": [{
+                "query": query, "start_date": "2026-11-19T05:00:00Z",
+                "categories": ["entertainment"], "is_active": True,
+            }],
+        }
+    for client in knowledge:
+        client.get_entity.return_value = {"entities": {"Q140423087": {
+            "id": "Q140423087", "type": "item",
+            "sitelinks": {"kowiki": {"site": "kowiki", "title": query}},
+            "claims": {"P31": [{
+                "rank": "normal", "mainsnak": {
+                    "property": "P31", "datatype": "wikibase-item",
+                    "snaktype": "value", "datavalue": {
+                        "type": "wikibase-entityid",
+                        "value": {"entity-type": "item", "id": "Q5398426"},
+                    },
+                },
+            }]},
+        }}}
+    search_factory = Mock(side_effect=search)
+    wiki_factory = Mock(side_effect=knowledge)
+    monkeypatch.setattr(supply, "_searchapi_client", search_factory)
+    monkeypatch.setattr(supply, "_wikidata_client", wiki_factory)
+    monkeypatch.setattr(supply, "_interest_topics", lambda: {})
+    monkeypatch.setattr(supply, "now_utc", lambda: NOW)
+    original = supply.WikidataInterestAdapter
+
+    def fixed_clock(*args, **kwargs):
+        return original(*args, **kwargs, clock=lambda: NOW)
+
+    monkeypatch.setattr(supply, "WikidataInterestAdapter", fixed_clock)
+    return search, knowledge, search_factory, wiki_factory
+
+
+@pytest.mark.parametrize("query,uses_evidence", [
+    ("욕망의 덫", True), ("신작 웹툰", False),
+])
+def test_wikidata_role_binding_and_writer(monkeypatch, query, uses_evidence):
+    from app.trend_collection.searchapi_interest import (
+        EvidenceInterestSnapshot,
+        WikidataInterestSnapshot,
+    )
+
+    approved = supply.parse_profile(wikidata_profile_data(), NOW)
+    source = approved.source(supply.INTEREST_SOURCE_ID)
+    search, knowledge, sf, wf = _wikidata_roles(monkeypatch, query)
+    envelope = supply.collect_envelope(source, opportunity=1)
+    envelope.pop("diagnostics")
+    conn, journal, insert = _mock_writer(monkeypatch)
+    monkeypatch.setattr(supply, "_read_profile", lambda: approved)
+    # Exercise the real scope/freshness gate in the actual Writer transaction.
+    original_check = supply.validate_snapshot_freshness
+    monkeypatch.setattr(
+        supply, "_assert_current",
+        lambda profile, item: original_check(profile, item, NOW),
+    )
+    monkeypatch.setattr(supply, "OperationalJournal", lambda _: journal)
+    assert supply.run_writer(approved, envelope)["status"] == "COMMITTED"
+    item = insert.call_args.args[1]
+    assert type(item) is WikidataInterestSnapshot
+    assert (item.classification_evidence is not None) is uses_evidence
+    assert item.child_name == ("기타" if uses_evidence else "웹툰·애니메이션")
+    assert item.thumbnail_url is None
+    conn.commit.assert_called_once()
+    assert journal.finish.call_args.args[-1] == "COMMITTED"
+    assert [call.args for call in sf.call_args_list] == [("collect",), ("write",)]
+    assert all(call.kwargs == {"trending_only": True} for call in sf.call_args_list)
+    assert [call.args for call in wf.call_args_list] == [("collect",), ("write",)]
+    for client in search:
+        client.trending_now.assert_called_once()
+        client.related_news.assert_not_called()
+    for client in knowledge:
+        assert client.get_entity.call_count == int(uses_evidence)
+    legacy = wikidata_profile_data()
+    legacy["sources"][0]["scope"] = supply.INTEREST_HYBRID_SCOPE
+    legacy["sources"][0].pop("evidence_rights_ref")
+    with pytest.raises(SupplyBlocked, match="WIKIDATA_SNAPSHOT_INVALID"):
+        validate_snapshot_freshness(supply.parse_profile(legacy, NOW), item, NOW)
+    staging = EvidenceInterestSnapshot(**{
+        field: getattr(item, field)
+        for field in EvidenceInterestSnapshot.__dataclass_fields__
+    })
+    with pytest.raises(SupplyBlocked, match="SNAPSHOT_TYPE_NOT_SUPPORTED"):
+        validate_snapshot_freshness(approved, staging, NOW)
+    if uses_evidence:
+        with pytest.raises(SupplyBlocked, match="WIKIDATA_SNAPSHOT_INVALID"):
+            validate_snapshot_freshness(
+                approved, replace(item, child_name="드라마"), NOW,
+            )
+
+
+def test_wikidata_writer_mismatch_blocks_before_db(monkeypatch):
+    approved = supply.parse_profile(wikidata_profile_data(), NOW)
+    _, knowledge, _, _ = _wikidata_roles(monkeypatch)
+    source = approved.source(supply.INTEREST_SOURCE_ID)
+    envelope = supply.collect_envelope(source, opportunity=1)
+    envelope.pop("diagnostics")
+    knowledge[1].get_entity.return_value = {
+        "entities": {"-1": {"missing": ""}},
+    }
+    connector = Mock()
+    journal = Mock()
+    monkeypatch.setattr(supply, "_make_engine", connector)
+    monkeypatch.setattr(supply, "OperationalJournal", journal)
+    with pytest.raises(SupplyBlocked, match="INTEREST_CLASSIFICATION_UNCONFIRMED"):
+        supply.run_writer(approved, envelope)
+    connector.assert_not_called()
+    journal.assert_not_called()
+
+
+@pytest.mark.parametrize("opportunity", [None, 0, True, -1, 10**18 + 1])
+def test_wikidata_collector_rejects_invalid_opportunity_before_binding(
+    monkeypatch, opportunity,
+):
+    approved = supply.parse_profile(wikidata_profile_data(), NOW)
+    binder = Mock()
+    monkeypatch.setattr(supply, "_operational_adapter", binder)
+    with pytest.raises(SupplyBlocked, match="INVALID_INTEREST_OPPORTUNITY"):
+        supply.collect_envelope(
+            approved.source(supply.INTEREST_SOURCE_ID), opportunity=opportunity,
+        )
+    binder.assert_not_called()

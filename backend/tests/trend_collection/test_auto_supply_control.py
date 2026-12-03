@@ -624,3 +624,180 @@ def test_child_accepts_searchapi_empty_but_not_wrong_source(monkeypatch, source)
     assert control.run_child(101, 'collect', source_id=source)[0] == 0
     with pytest.raises(RuntimeError, match='CHILD_OUTCOME_UNKNOWN'):
         control.run_child(101, 'collect', source_id='igdb:visits')
+
+@pytest.mark.skipif(os.name != 'posix', reason='Linux durable state only')
+def test_combined_igdb_scope_preserves_diagnostics_and_cursor(tmp_path):
+    path = tmp_path / 'state.json'
+    profile = _profile('igdb:visits')
+    profile.sources[0].scope = 'IGDB_VISITS_FACTS_LINK_DIVERSITY_COVER_V1'
+    preview = {'candidate_identity': 'igdb-game:87622'}
+    envelope = {
+        'source_id': 'igdb:visits', 'preview': preview,
+        'diagnostics': {'examined': 20, 'eligible': 1, 'ROOT_OTHER': 1},
+    }
+    child = Mock(side_effect=[
+        (0, envelope),
+        (0, {'status': 'COMMITTED', 'candidate_identity': 'igdb-game:87622'}),
+    ])
+    result = cycle(profile, path, READY, child=child, clock=lambda: NOW)
+    assert child.call_args_list[1].args == (
+        102, 'write', {'source_id': 'igdb:visits', 'preview': preview},
+    )
+    assert result['diagnostics'] == envelope['diagnostics']
+    assert result['source_id'] == 'igdb:visits'
+    state = load_state(path, lambda p: json.loads(p.read_text()))
+    assert state['pending'] is False
+    assert state['igdb_last_game_id'] == 87622
+    assert state['last_completed_source_id'] == 'igdb:visits'
+    assert state['not_before'] == NOW + INTERVAL
+
+
+WIKI_SCOPE = 'SEARCHAPI_KR_INTEREST_WIKIDATA_V1'
+INTEREST_ID = 'searchapi-kr-interest'
+ORDINAL = 'interest_completed_opportunities'
+
+
+def _wiki_profile():
+    profile = _profile(INTEREST_ID)
+    profile.sources[0].scope = WIKI_SCOPE
+    return profile
+
+
+@pytest.mark.parametrize('value', [None, True, -1, '1', 10**18 + 1])
+def test_wikidata_opportunity_state_rejects_invalid_values(tmp_path, value):
+    with pytest.raises(RuntimeError, match='SCHEDULER_STATE_INVALID'):
+        load_state(tmp_path, lambda _: {**READY, ORDINAL: value})
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Linux durable state only')
+def test_wikidata_opportunity_persists_across_restart(tmp_path):
+    path = tmp_path / 'state.json'
+    state = READY
+    for opportunity in range(1, 4):
+        child = Mock(return_value=(0, {
+            'source_id': INTEREST_ID, 'status': 'NO_ELIGIBLE_CANDIDATE',
+            'diagnostics': {'EVIDENCE_MISS': 1},
+        }))
+        result = cycle(_wiki_profile(), path, state, child=child,
+                       clock=lambda: NOW + (opportunity - 1) * INTERVAL)
+        assert result['status'] == 'SKIP_NO_CANDIDATE'
+        assert result['diagnostics'] == {'EVIDENCE_MISS': 1}
+        child.assert_called_once_with(
+            101, 'collect', source_id=INTEREST_ID, opportunity=opportunity,
+        )
+        state = load_state(path, lambda p: json.loads(p.read_text()))
+        assert state[ORDINAL] == opportunity
+
+
+@pytest.mark.parametrize('status', ['COMMITTED', 'SKIP_EXISTING_RELEASE'])
+@pytest.mark.parametrize('evidence', [None, {'evidence_ref': 'a' * 64}])
+@pytest.mark.skipif(os.name != 'posix', reason='Linux durable state only')
+def test_wikidata_success_advances_ordinal_and_only_direct_cursor(
+    tmp_path, status, evidence,
+):
+    state = {**READY, ORDINAL: 2, 'interest_last_case_key': 'b' * 64}
+    preview = {'scope': WIKI_SCOPE, 'case_key': 'a' * 64,
+               'classification_evidence': evidence}
+    child = Mock(side_effect=[
+        (0, {'source_id': INTEREST_ID, 'preview': preview}),
+        (0, {'status': status, 'candidate_identity': 'searchapi-interest:' + 'a'*64}),
+    ])
+    path = tmp_path / 'state.json'
+    cycle(_wiki_profile(), path, state, child=child, clock=lambda: NOW)
+    assert child.call_args_list[0].kwargs == {
+        'source_id': INTEREST_ID, 'after_case_key': 'b' * 64, 'opportunity': 3,
+    }
+    after = json.loads(path.read_text())
+    assert after[ORDINAL] == 3
+    assert after['interest_last_case_key'] == ('a' if evidence is None else 'b') * 64
+
+
+@pytest.mark.parametrize('reason', [
+    'WIKIDATA_MAXLAG', 'WIKIDATA_HTTP_429', 'WIKIDATA_HTTP_503',
+])
+@pytest.mark.parametrize('writer', [False, True])
+def test_wikidata_rate_limit_keeps_opportunity_and_longer_deadline(reason, writer):
+    previous = {**READY, ORDINAL: 2}
+    result = {'status': 'HOLD', 'reason': reason,
+              'retry_not_before': NOW + 3 * INTERVAL}
+    state = next_state(result, NOW, previous, writer=writer,
+                       source_id=INTEREST_ID, interest_opportunity=3)
+    assert state[ORDINAL] == 2
+    assert state['not_before'] == NOW + 3 * INTERVAL
+    assert state['rate_failures'] == 1
+    assert state['pending'] is False
+
+
+def test_wikidata_unrelated_source_preserves_ordinal():
+    previous = {**READY, ORDINAL: 2}
+    result = next_state({'status': 'COMMITTED'}, NOW, previous, writer=True,
+                        source_id='igdb:visits')
+    assert result[ORDINAL] == 2
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Linux durable state only')
+def test_wikidata_crash_preserves_pending_and_ordinal(tmp_path):
+    path = tmp_path / 'state.json'
+    state = {**READY, ORDINAL: 2}
+    child = Mock(side_effect=RuntimeError('crash'))
+    with pytest.raises(RuntimeError, match='crash'):
+        cycle(_wiki_profile(), path, state, child=child, clock=lambda: NOW)
+    saved = json.loads(path.read_text())
+    assert saved['pending'] is True and saved[ORDINAL] == 2
+    child.reset_mock()
+    assert cycle(_wiki_profile(), path, saved, child=child,
+                 clock=lambda: NOW)['reason'] == 'SCHEDULER_INVESTIGATION_REQUIRED'
+    child.assert_not_called()
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Linux child process contract')
+def test_wikidata_child_passes_opportunity_and_rejects_wrong_role(monkeypatch):
+    import pwd
+
+    from scripts import auto_supply_control as control
+
+    monkeypatch.setattr(pwd, 'getpwuid', lambda _: SimpleNamespace(
+        pw_name='trend-collector', pw_gid=200,
+    ))
+    runner = Mock(return_value=SimpleNamespace(
+        returncode=0,
+        stdout=json.dumps({
+            'source_id': INTEREST_ID, 'status': 'NO_ELIGIBLE_CANDIDATE',
+        }).encode(),
+    ))
+    monkeypatch.setattr(control.subprocess, 'run', runner)
+    control.run_child(101, 'collect', source_id=INTEREST_ID, opportunity=3)
+    assert runner.call_args.args[0][-2:] == ['--opportunity', '3']
+    assert runner.call_args.kwargs['timeout'] == 120
+    with pytest.raises(RuntimeError, match='INVALID_INTEREST_OPPORTUNITY'):
+        control.run_child(101, 'write', opportunity=3)
+    runner.assert_called_once()
+
+
+@pytest.mark.parametrize('status', ['COMMITTED', 'SKIP_EXISTING_RELEASE'])
+@pytest.mark.parametrize('evidence', [None, {'evidence_ref': 'a' * 64}])
+@pytest.mark.skipif(os.name != 'posix', reason='Linux durable state only')
+def test_combined_scope_advances_ordinal_and_preserves_news_deadline(
+    tmp_path, status, evidence,
+):
+    profile = _wiki_profile()
+    scope = 'SEARCHAPI_KR_INTEREST_WIKIDATA_RELATED_V1'
+    profile.sources[0].scope = scope
+    state = {**READY, ORDINAL: 2, 'interest_last_case_key': 'b' * 64}
+    preview = {'scope': scope, 'case_key': 'a' * 64,
+               'classification_evidence': evidence}
+    child = Mock(side_effect=[
+        (0, {'source_id': INTEREST_ID, 'preview': preview}),
+        (0, {'status': status, 'candidate_identity': 'searchapi-interest:' + 'a' * 64,
+             'related_news_status': 'RATE_LIMITED',
+             'retry_not_before': NOW + 3 * INTERVAL}),
+    ])
+    path = tmp_path / 'state.json'
+    result = cycle(profile, path, state, child=child, clock=lambda: NOW)
+    assert result['related_news_status'] == 'RATE_LIMITED'
+    assert child.call_args_list[0].kwargs['opportunity'] == 3
+    after = json.loads(path.read_text())
+    assert after[ORDINAL] == 3
+    assert after['interest_last_case_key'] == ('a' if evidence is None else 'b') * 64
+    assert after['not_before'] == NOW + 3 * INTERVAL
+    assert after['pending'] is False

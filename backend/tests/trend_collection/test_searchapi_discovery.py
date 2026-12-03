@@ -1,5 +1,6 @@
 """Pure discovery checks; never performs network I/O, DB writes or publication."""
 
+from collections import Counter
 from datetime import datetime, timezone
 
 import pytest
@@ -59,6 +60,53 @@ def test_out_of_scope_filtered_but_inactive_24h_signal_retained():
     assert len(result) == 1
     assert result[0].is_active is False
     assert result[0].possible_root_codes == frozenset({"FOOD"})
+
+
+def test_interest_ended_without_state_never_becomes_active():
+    ended = _trend(end_date="2026-11-22T11:00:00Z")
+    ended.pop("is_active")
+    ended.pop("news_token")
+    counts, reasons = Counter(), Counter()
+    leads = parse_trending_now(
+        _trends([ended, _trend()]), now=NOW, interest_only=True,
+        allow_missing_news_token=True, diagnostics=counts,
+        invalid_record_first_reason=reasons,
+    )
+    assert len(leads) == 1
+    assert leads[0].is_active is True
+    assert counts == {"raw_total": 2, "INACTIVE_TREND": 1}
+    assert not reasons
+    # Keep the legacy News contract unchanged.
+    assert not parse_trending_now(_trends([ended]), now=NOW)
+
+
+@pytest.mark.parametrize("end_date", [
+    None, "invalid", "2026-11-22T09:00:00Z", "2026-11-22T12:01:00Z",
+])
+def test_interest_missing_state_without_valid_end_is_invalid(end_date):
+    item = _trend(end_date=end_date)
+    item.pop("is_active")
+    counts, reasons = Counter(), Counter()
+    assert not parse_trending_now(
+        _trends([item]), now=NOW, interest_only=True,
+        allow_missing_news_token=True, diagnostics=counts,
+        invalid_record_first_reason=reasons,
+    )
+    assert counts == {"raw_total": 1, "INVALID_RECORD": 1}
+    assert reasons == {"STATE_MISSING_OR_INVALID": 1}
+
+
+def test_interest_ended_record_still_requires_valid_fields():
+    item = _trend(query=None, end_date="2026-11-22T11:00:00Z")
+    item.pop("is_active")
+    counts, reasons = Counter(), Counter()
+    assert not parse_trending_now(
+        _trends([item]), now=NOW, interest_only=True,
+        allow_missing_news_token=True, diagnostics=counts,
+        invalid_record_first_reason=reasons,
+    )
+    assert counts == {"raw_total": 1, "INVALID_RECORD": 1}
+    assert reasons == {"INVALID_QUERY": 1}
 
 
 def test_deduplication_and_bound():

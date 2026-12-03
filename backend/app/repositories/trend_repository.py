@@ -22,6 +22,10 @@ from app.models.trend_category_map import TrendCategoryMap
 from app.models.trend_related_article import TrendRelatedArticle
 from app.models.trend_source import TrendSource
 from app.trend_collection.igdb_retention_policy import MAX_POLICY_DAYS
+from app.trend_collection.searchapi_explore_snapshot import (
+    PREFIX as EXPLORE_PREFIX,
+    VISIBILITY_WINDOW as EXPLORE_WINDOW,
+)
 from app.trend_collection.searchapi_interest import (
     SOURCE_URL as INTEREST_SOURCE_URL,
     WINDOW as INTEREST_WINDOW,
@@ -69,6 +73,15 @@ class TrendRepository:
                 TrendSource.external_id.is_not(None),
                 TrendSource.external_id.startswith("searchapi-interest:"),
                 TrendSource.collected_at <= now - timedelta(hours=24),
+            ),
+            and_(
+                TrendSource.platform == TrendSourcePlatform.ETC,
+                TrendSource.external_id.is_not(None),
+                TrendSource.external_id.startswith(EXPLORE_PREFIX),
+                or_(
+                    TrendSource.collected_at <= now - EXPLORE_WINDOW,
+                    TrendSource.collected_at > now,
+                ),
             ),
         )
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections import Counter
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from getpass import getpass
@@ -23,6 +24,7 @@ from app.trend_collection.searchapi_discovery import (
     parse_trending_now,
     summarize_trend_response,
 )
+from app.trend_collection.searchapi_interest_classifier import classify
 
 _ROOT_PRIORITY = ("FOOD", "ENTERTAINMENT", "FASHION", "BEAUTY", "GAME", "IT_DIGITAL")
 MAX_NEWS_QUERIES = 2
@@ -154,6 +156,47 @@ def collect_official_report(
     return report
 
 
+def collect_classification_audit(client: SearchApiClient, *, now: datetime) -> dict:
+    """One read-only request; no operational catalog or raw response output."""
+    raw = client.trending_now()
+    counts = Counter()
+    fields = Counter()
+    leads = parse_trending_now(
+        raw, now=now, allow_missing_news_token=True,
+        interest_only=True, diagnostics=counts,
+        invalid_record_first_reason=fields,
+    )
+    # Deliberately exclude catalog matches: assess the rule-only behavior.
+    decisions = Counter()
+    rows = []
+    for lead in leads:
+        decision = classify(lead, {})
+        decisions[decision.method if decision.eligible else decision.reason_code] += 1
+        if decision.reason_code == "TOPIC_ELIGIBILITY_UNCONFIRMED":
+            continue
+        rows.append({
+            "query": lead.query,
+            "possible_root_codes": sorted(lead.possible_root_codes),
+            "rule_only_reason": decision.reason_code,
+            "rule_only_method": decision.method,
+            "rule_only_category": (
+                [decision.parent_code, decision.child_name]
+                if decision.eligible else None
+            ),
+        })
+    return {
+        "status": "READ_ONLY_DISCOVERY",
+        "publication_authorization": "NONE",
+        "mode": "CLASSIFICATION_AUDIT",
+        "requests_executed": 1,
+        "parser_counts": dict(counts),
+        "invalid_record_first_reason": dict(fields),
+        "rule_only_counts": dict(decisions),
+        "catalog_evaluated": False,
+        "local_review_only": rows,
+    }
+
+
 def collect_content_report(client: SearchApiClient, *, topic: str) -> dict:
     """One Google request for a manually selected non-sensitive product/work."""
     links = parse_official_search_links(
@@ -201,6 +244,10 @@ def main(argv: list[str] | None = None) -> int:
         "--content-topic",
         help="One Google request for a reviewed product/work topic, no News calls",
     )
+    mode.add_argument(
+        "--classification-audit", action="store_true",
+        help="One Trending request; local rule and parser diagnosis, no News",
+    )
     args = parser.parse_args(argv)
     if not args.live:
         parser.error("live requests are opt-in: pass --live")
@@ -212,7 +259,9 @@ def main(argv: list[str] | None = None) -> int:
         client = SearchApiClient(key)
         del key
         now = datetime.now(timezone.utc)
-        if args.content_topic is not None:
+        if args.classification_audit:
+            report = collect_classification_audit(client, now=now)
+        elif args.content_topic is not None:
             report = collect_content_report(client, topic=args.content_topic)
         elif args.official_source:
             report = collect_official_report(

@@ -65,6 +65,7 @@ def _timestamp(value: object, now: datetime) -> datetime | None:
 def parse_trending_now(
     payload: object, *, now: datetime, allow_missing_news_token: bool = False,
     interest_only: bool = False, diagnostics: Counter | None = None,
+    invalid_record_first_reason: Counter | None = None,
 ) -> tuple[TrendingLead, ...]:
     """Use category labels only as hints, never as a concrete child category."""
     if now.tzinfo is None or now.utcoffset() is None:
@@ -81,22 +82,49 @@ def parse_trending_now(
     candidates: list[TrendingLead] = []
     if diagnostics is not None:
         diagnostics["raw_total"] = len(payload["trends"])
+
+    def invalid(reason: str) -> None:
+        if diagnostics is not None:
+            diagnostics["INVALID_RECORD"] += 1
+        if invalid_record_first_reason is not None:
+            invalid_record_first_reason[reason] += 1
+
     for item in payload["trends"]:
-        if not isinstance(item, dict) or type(item.get("is_active")) is not bool:
-            if diagnostics is not None:
-                diagnostics["INVALID_RECORD"] += 1
+        if not isinstance(item, dict):
+            invalid("NOT_OBJECT")
             continue
+        state = item.get("is_active")
+        started = _timestamp(item.get("start_date"), now)
+        if type(state) is not bool:
+            # SearchApi can omit is_active for an ended trend. Only the
+            # interest path accepts this form, and it can never be active.
+            ended = _timestamp(item.get("end_date"), now)
+            if (
+                interest_only and "is_active" not in item
+                and started is not None and ended is not None
+                and started <= ended <= now
+            ):
+                state = False
+            else:
+                invalid("STATE_MISSING_OR_INVALID")
+                continue
         query = _clean_text(item.get("query"), limit=255)
         token = _clean_text(item.get("news_token"), limit=2048)
         if token is None and allow_missing_news_token:
             token = ""
-        started = _timestamp(item.get("start_date"), now)
         categories = item.get("categories")
-        if (query is None or token is None or started is None
-                or not isinstance(categories, list) or not categories
+        if query is None:
+            invalid("INVALID_QUERY")
+            continue
+        if token is None:
+            invalid("INVALID_NEWS_TOKEN")
+            continue
+        if started is None:
+            invalid("INVALID_START_DATE")
+            continue
+        if (not isinstance(categories, list) or not categories
                 or any(not isinstance(value, str) for value in categories)):
-            if diagnostics is not None:
-                diagnostics["INVALID_RECORD"] += 1
+            invalid("INVALID_CATEGORIES")
             continue
         # An unknown / out-of-scope category cannot silently become a safe one.
         if any(value not in _ALLOWED_TOPICS for value in categories):
@@ -106,7 +134,7 @@ def parse_trending_now(
         possible = frozenset().union(*(_ALLOWED_TOPICS[value] for value in categories))
         if interest_only:
             reason = None
-            if not item["is_active"]:
+            if not state:
                 reason = "INACTIVE_TREND"
             elif not timedelta(0) <= now - started <= timedelta(hours=24):
                 reason = "STALE_TREND"
@@ -123,7 +151,7 @@ def parse_trending_now(
             continue
         seen.add(key)
         candidates.append(
-            TrendingLead(query, started, token, possible, item["is_active"])
+            TrendingLead(query, started, token, possible, state)
         )
         # Hybrid scans the already byte-bounded client response.
         # Earlier unclassifiable leads must not hide later eligible subjects.

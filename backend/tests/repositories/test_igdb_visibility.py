@@ -155,3 +155,48 @@ def test_latest_source_does_not_return_expired_igdb(db_session: Session):
     assert result[mixed.trend_id].source_id == alternative.source_id
     assert only_expired.trend_id not in result
     assert result[recent.trend_id].source_id == fresh.source_id
+
+
+def test_explore_visibility_48h_boundary_and_refresh(db_session: Session):
+    at = NOW.replace(tzinfo=None)
+    old = _trend(db_session, "expiry-explore-old", at - timedelta(hours=48))
+    source = _source(
+        db_session, old, "searchapi-explore-topic:" + "a" * 64 + ":wikidata:Q1",
+        at - timedelta(hours=48),
+        url="https://trends.google.com/trends/explore",
+    )
+    recent = _trend(
+        db_session, "expiry-explore-recent", at - timedelta(hours=48, seconds=-1),
+    )
+    _source(
+        db_session, recent, "searchapi-explore-topic:" + "b" * 64 + ":wikidata:Q2",
+        at - timedelta(hours=48, seconds=-1),
+        url="https://trends.google.com/trends/explore",
+    )
+    future = _trend(db_session, "expiry-explore-future", at + timedelta(seconds=1))
+    _source(
+        db_session, future, "searchapi-explore-topic:" + "c" * 64 + ":wikidata:Q3",
+        at + timedelta(seconds=1), url="https://trends.google.com/trends/explore",
+    )
+    repository = _repository(db_session)
+    page = _page(repository)
+    assert old.trend_id not in page
+    assert recent.trend_id in page
+    assert future.trend_id not in page
+    source.collected_at = at
+    old.last_collected_at = at
+    db_session.flush()
+    assert old.trend_id in _page(repository)
+    old.status = TrendStatus.HIDDEN
+    db_session.flush()
+    assert old.trend_id not in _page(repository)
+
+
+def test_explore_expiry_preserves_nullable_legacy_source(db_session: Session):
+    at = NOW.replace(tzinfo=None) - timedelta(days=180)
+    trend = _trend(db_session, "expiry-explore-null-legacy", at)
+    source = _source(db_session, trend, None, at, url="https://example.org/legacy")
+    repo = _repository(db_session)
+    assert trend.trend_id in _page(repo)
+    latest = repo.find_latest_sources_by_trend_ids([trend.trend_id])
+    assert latest[trend.trend_id].source_id == source.source_id

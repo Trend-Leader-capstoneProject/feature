@@ -42,6 +42,22 @@ BLOCKED = frozenset(
     "사생활 논란 사건 사고 사망 범죄 정치 질병 치료 폭로 열애 이혼 성인".split()
 )
 CATALOG_PAIRS = frozenset(RULES) | {("ENTERTAINMENT", "연예인·스타")}
+CONTEXTUAL_VERSION = "interest-rules-4"
+# Explicit product types only; no work titles or ambiguous scent terms.
+CONTEXTUAL_ANCHORS = {
+    "러닝화": ("FASHION", "신발"),
+    "백팩": ("FASHION", "가방"),
+    "립틴트": ("BEAUTY", "메이크업"),
+    "선크림": ("BEAUTY", "스킨케어"),
+    "초콜릿": ("FOOD", "식품·음료"),
+    "오드퍼퓸": ("BEAUTY", "향수"),
+}
+CONTEXTUAL_BLOCKED = frozenset(
+    "가짜 없는 아닌 고향 대한 의미 뜻 부작용 위험 리콜 유해 알레르기 "
+    "불매 혐오 사기 살인 아토피 화상 중독 비교".split()
+)
+CONTEXTUAL_MARKER = "브랜드"
+CONTEXTUAL_SUBJECT_LENGTH = (2, 40)
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,12 +72,21 @@ class ClassificationDecision:
     def eligible(self) -> bool:
         return self.parent_code is not None and self.child_name is not None
 
+    @property
+    def needs_evidence(self) -> bool:
+        return self.method == "NEEDS_EVIDENCE"
+
 
 def _reject(reason: str) -> ClassificationDecision:
     return ClassificationDecision(None, None, "REJECTED", reason)
 
 
-def classify(
+def _needs_evidence() -> ClassificationDecision:
+    # Unresolved subjects are not publishable, even with a single root hint.
+    return ClassificationDecision(None, None, "NEEDS_EVIDENCE", "NO_MATCHING_RULE")
+
+
+def _classify_strict(
     lead: TrendingLead, topics: dict[str, tuple[str, str]],
 ) -> ClassificationDecision:
     hints = lead.possible_root_codes
@@ -80,13 +105,13 @@ def classify(
     words = set(query.split())
     vocabulary = set().union(*(set(value.split()) for value in RULES.values()))
     if not words or not words <= vocabulary | MODIFIERS:
-        return _reject("NO_MATCHING_RULE")
+        return _needs_evidence()
     matches = {
         pair for pair, value in RULES.items()
         if words.intersection(value.split())
     }
     if not matches:
-        return _reject("NO_MATCHING_RULE")
+        return _needs_evidence()
     specific = {pair for pair in matches if pair[1] != "기타"}
     candidates = specific or matches
     # An explicit film context disambiguates the homonym.
@@ -111,3 +136,37 @@ def classify(
     child = next(iter(children))
     method = "RULE_RESOLVED" if len(matches) > 1 else "RULE_EXACT"
     return ClassificationDecision(root, child, method, "ELIGIBLE", ids)
+
+
+def classify(
+    lead: TrendingLead, topics: dict[str, tuple[str, str]], *,
+    contextual: bool = False,
+) -> ClassificationDecision:
+    decision = _classify_strict(lead, topics)
+    if not contextual or not decision.needs_evidence:
+        return decision
+    # One opaque qualifier, optional brand marker, one exact product type.
+    # This classifies a query topic, not the existence/identity of a brand.
+    words = normalize("NFC", lead.query).split()
+    if len(words) not in (2, 3) or words[1:-1] not in (
+        [], [CONTEXTUAL_MARKER],
+    ):
+        return decision
+    subject, anchor = words[0], words[-1]
+    pair = CONTEXTUAL_ANCHORS.get(anchor)
+    if pair is None or pair[0] not in lead.possible_root_codes:
+        return decision
+    low, high = CONTEXTUAL_SUBJECT_LENGTH
+    vocabulary = set().union(*(set(value.split()) for value in RULES.values()))
+    if (
+        not low <= len(subject) <= high or not subject.isalnum()
+        or not any(char.isalpha() for char in subject)
+        or any(
+            term in subject
+            for term in vocabulary | MODIFIERS | CONTEXTUAL_BLOCKED
+        )
+    ):
+        return decision
+    return ClassificationDecision(
+        *pair, "RULE_CONTEXTUAL", "ELIGIBLE", (f"{pair[0]}:{pair[1]}",),
+    )

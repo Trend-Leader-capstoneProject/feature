@@ -6,12 +6,16 @@ from hashlib import sha256
 
 from app.trend_collection.godot_release_collector import REPO
 from app.trend_collection.igdb_adapter import (
+    COVER_URL,
+    DIVERSITY_IMAGE_SCOPE as IGDB_DIVERSITY_IMAGE_SCOPE,
     DIVERSITY_SCOPE as IGDB_DIVERSITY_SCOPE,
+    IMAGE_SCOPE as IGDB_IMAGE_SCOPE,
     SCOPE as IGDB_SCOPE,
     SOURCE_ID as IGDB_SOURCE_ID,
     SOURCE_URL,
     VISITS_ID,
 )
+from app.trend_collection.interest_evidence import EvidenceMatch
 from app.trend_collection.publication_policy import (
     ContentSnapshot,
     PopularitySnapshot,
@@ -25,8 +29,11 @@ from app.trend_collection.searchapi_interest import (
     SOURCE_URL as INTEREST_URL,
     WINDOW as INTEREST_WINDOW,
     InterestSnapshot,
+    WikidataInterestSnapshot,
+    WikidataRelatedInterestSnapshot,
     _case_key,
 )
+from app.trend_collection.searchapi_interest_classifier import CATALOG_PAIRS
 from app.trend_collection.searchapi_related_articles import validate_selected_articles
 from app.trend_collection.searchapi_supply_snapshot import (
     NEWS_WINDOW,
@@ -35,13 +42,18 @@ from app.trend_collection.searchapi_supply_snapshot import (
     NewsSnapshot,
 )
 from app.trend_collection.supply_adapter import (
+    GODOT_ICON_URL,
+    GODOT_IMAGE_SCOPE,
     INTEREST_HYBRID_SCOPE,
     INTEREST_RELATED_SCOPE,
     INTEREST_SCOPE,
     INTEREST_SOURCE_ID,
+    INTEREST_WIKIDATA_RELATED_SCOPE,
+    INTEREST_WIKIDATA_SCOPE,
     SupplyBlocked,
     utc,
 )
+from app.trend_collection.wikidata_resolver import BINDING as WIKIDATA_BINDING
 
 GODOT_SCOPE = "GODOT_FACTS_LINK_V1"
 PREVIEW_WINDOW = timedelta(minutes=10)
@@ -72,8 +84,9 @@ def validate_snapshot_freshness(profile, snapshot, now: datetime) -> None:
     elif type(snapshot) is PopularitySnapshot:
         source_id, scope = IGDB_SOURCE_ID, IGDB_SCOPE
         children = {"PC 게임", "모바일 게임", "콘솔 게임"}
-        if profile.source(source_id).scope == IGDB_DIVERSITY_SCOPE:
-            scope = IGDB_DIVERSITY_SCOPE
+        approved_scope = profile.source(source_id).scope
+        if approved_scope in {IGDB_DIVERSITY_SCOPE, IGDB_DIVERSITY_IMAGE_SCOPE}:
+            scope = approved_scope
             children.add("기타")
         identity = snapshot.candidate_identity
         if (
@@ -90,7 +103,9 @@ def validate_snapshot_freshness(profile, snapshot, now: datetime) -> None:
             raise SupplyBlocked("SOURCE_SNAPSHOT_MISMATCH")
         reference_time = snapshot.calculated_at_utc
         window = POPULARITY_WINDOW
-    elif type(snapshot) is InterestSnapshot:
+    elif type(snapshot) in (
+        InterestSnapshot, WikidataInterestSnapshot, WikidataRelatedInterestSnapshot,
+    ):
         source_id, scope = INTEREST_SOURCE_ID, INTEREST_SCOPE
         if (
             not isinstance(snapshot.candidate_identity, str)
@@ -108,7 +123,47 @@ def validate_snapshot_freshness(profile, snapshot, now: datetime) -> None:
         ):
             raise SupplyBlocked("SOURCE_SNAPSHOT_MISMATCH")
         approved = profile.source(source_id)
-        if approved.scope == INTEREST_RELATED_SCOPE:
+        if type(snapshot) in (
+            WikidataInterestSnapshot, WikidataRelatedInterestSnapshot,
+        ):
+            combined = type(snapshot) is WikidataRelatedInterestSnapshot
+            scope = (
+                INTEREST_WIKIDATA_RELATED_SCOPE if combined else INTEREST_WIKIDATA_SCOPE
+            )
+            pair = (snapshot.parent_code, snapshot.child_name)
+            evidence = snapshot.classification_evidence
+            if (
+                approved.scope != scope
+                or not getattr(approved, "evidence_rights_ref", None)
+                or (not combined and snapshot.related_articles)
+                or snapshot.source_title is not None
+                or pair not in CATALOG_PAIRS
+                or (evidence is not None and (
+                    type(evidence) is not EvidenceMatch
+                    or not isinstance(evidence.query, str)
+                    or _case_key(evidence.query) != _case_key(snapshot.title)
+                    or (evidence.parent_code, evidence.child_name) != pair
+                    or pair not in WIKIDATA_BINDING.category_pairs
+                    or not isinstance(evidence.evidence_ref, str)
+                    or re.fullmatch(r"[a-f0-9]{64}", evidence.evidence_ref) is None
+                ))
+            ):
+                raise SupplyBlocked("WIKIDATA_SNAPSHOT_INVALID")
+            if combined:
+                try:
+                    validate_selected_articles(
+                        snapshot.related_articles, topic=snapshot.title,
+                        observed=utc(snapshot.observed_at_utc),
+                        rules=approved.article_rules,
+                    )
+                    if any(
+                        article.title is not None
+                        for article in snapshot.related_articles
+                    ):
+                        raise ValueError("ARTICLE_TITLE_SCOPE_NOT_APPROVED")
+                except (TypeError, ValueError, OverflowError, AttributeError):
+                    raise SupplyBlocked("ARTICLE_SNAPSHOT_INVALID") from None
+        elif approved.scope == INTEREST_RELATED_SCOPE:
             scope = INTEREST_RELATED_SCOPE
             try:
                 validate_selected_articles(
@@ -147,8 +202,24 @@ def validate_snapshot_freshness(profile, snapshot, now: datetime) -> None:
         window = NEWS_WINDOW
     else:
         raise SupplyBlocked("SNAPSHOT_TYPE_NOT_SUPPORTED")
+    approved_scope = profile.source(source_id).scope
+    thumbnail = snapshot.thumbnail_url
+    if type(snapshot) is ContentSnapshot and approved_scope == GODOT_IMAGE_SCOPE:
+        scope = GODOT_IMAGE_SCOPE
+        if thumbnail != GODOT_ICON_URL and thumbnail is not None:
+            raise SupplyBlocked("THUMBNAIL_SNAPSHOT_INVALID")
+    elif type(snapshot) is PopularitySnapshot and approved_scope in {
+        IGDB_IMAGE_SCOPE, IGDB_DIVERSITY_IMAGE_SCOPE,
+    }:
+        scope = approved_scope
+        if thumbnail is not None and (
+            not isinstance(thumbnail, str) or COVER_URL.fullmatch(thumbnail) is None
+        ):
+            raise SupplyBlocked("THUMBNAIL_SNAPSHOT_INVALID")
+    elif thumbnail is not None:
+        raise SupplyBlocked("THUMBNAIL_SCOPE_NOT_APPROVED")
     if (
-        profile.source(source_id).scope != scope
+        approved_scope != scope
         or snapshot.external_id != snapshot.candidate_identity
         or snapshot.platform != "ETC"
         or snapshot.source_key != sha256(
