@@ -42,6 +42,10 @@ class ExploreItem:
     evidence_ref: str
 
 
+def field_batch_id(root, slot):
+    return "explore-" + sha256(f"{root}:{slot}".encode("ascii")).hexdigest()
+
+
 @dataclass(frozen=True, slots=True)
 class ExploreField:
     root: str
@@ -52,9 +56,7 @@ class ExploreField:
     @property
     def batch_id(self):
         # Slot belongs to the future protected scheduler, never a user input.
-        return "explore-" + sha256(
-            f"{self.root}:{self.slot}".encode("ascii"),
-        ).hexdigest()
+        return field_batch_id(self.root, self.slot)
 
     @property
     def digest(self):

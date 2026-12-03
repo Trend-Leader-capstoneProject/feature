@@ -10,13 +10,24 @@ from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 
+from app.trend_collection.explore_followup_budget import (
+    ISSUANCE_NAME,
+    bounds,
+    followup,
+    issuance,
+    reservation,
+    reservation_name,
+    slot_allowed,
+    validate_issuance,
+    validate_reservation,
+)
 from app.trend_collection.publication_policy import _digest
 from app.trend_collection.searchapi_explore import (
     GROUPS,
-    INITIAL_MAX_CYCLES,
     SEARCHAPI_CYCLE_RESERVATION,
 )
 from app.trend_collection.searchapi_explore_diagnostics import validate_diagnostics
+from app.trend_collection.searchapi_explore_snapshot import field_batch_id
 from app.trend_collection.supply_adapter import utc
 from scripts import auto_supply_control as legacy, run_auto_supply as base
 
@@ -30,6 +41,8 @@ TERMINAL = frozenset({"COMMITTED", "EMPTY", "COLLECT_HOLD", "ROLLED_BACK", "RATE
 
 def initial_state(profile, previous, now):
     """Explicit admin provisioning only; preserve legacy cooldown and HOLD."""
+    if followup(profile) is not None:
+        raise RuntimeError("EXPLORE_FOLLOWUP_INITIALIZE_REQUIRED")
     if previous["pending"]:
         raise RuntimeError("LEGACY_INVESTIGATION_REQUIRED")
     return {
@@ -40,25 +53,58 @@ def initial_state(profile, previous, now):
     }
 
 
+def followup_state(profile, previous, now):
+    grant = followup(profile)
+    if grant is None or previous["pending"]:
+        raise RuntimeError("EXPLORE_FOLLOWUP_INITIALIZE_BLOCKED")
+    return {
+        "version": 2, "journal_id": profile.journal_id, "target": profile.target,
+        "budget_id": grant.budget_id, "approval_digest": _digest(asdict(profile)),
+        "ordinal": grant.start_ordinal, "next_group": 0, "pending": False,
+        "not_before": max(now, previous["not_before"], grant.wsl_not_before),
+        "last_clock": now, "rate_failures": 0, "outcomes": [],
+    }
+
+
 def validate_state(raw, profile):
+    grant = followup(profile)
+    lower, upper = bounds(profile)
     keys = {
         "version", "journal_id", "target", "ordinal", "next_group", "pending",
         "not_before", "last_clock", "rate_failures", "outcomes",
     }
+    if grant is not None:
+        keys |= {"budget_id", "approval_digest"}
     if (type(raw) is not dict or set(raw) != keys
-            or type(raw["version"]) is not int or raw["version"] != 1
+            or type(raw["version"]) is not int
+            or raw["version"] != (2 if grant is not None else 1)
             or raw["journal_id"] != profile.journal_id
             or raw["target"] != profile.target
             or type(raw["pending"]) is not bool
             or type(raw["next_group"]) is not int or raw["next_group"] not in (0, 1)
             or type(raw["ordinal"]) is not int
-            or not 0 <= raw["ordinal"] <= INITIAL_MAX_CYCLES
+            or not lower <= raw["ordinal"] <= upper
             or any(type(raw[k]) is not int or raw[k] < 0
                    for k in ("not_before", "last_clock", "rate_failures"))
             or raw["rate_failures"] > 3
             or raw["rate_failures"] == 3 and not raw["pending"]
             or type(raw["outcomes"]) is not list or len(raw["outcomes"]) > 3):
         raise RuntimeError("EXPLORE_STATE_INVALID")
+    if grant is not None:
+        if (raw["budget_id"] != grant.budget_id
+                or raw["approval_digest"] != _digest(asdict(profile))
+                or raw["not_before"] < grant.wsl_not_before
+                or raw["next_group"] != (
+                    (raw["ordinal"] - int(raw["pending"])) % len(GROUPS)
+                )
+                or (raw["ordinal"] == lower and (
+                    raw["pending"] or raw["outcomes"] or raw["rate_failures"]
+                    or raw["not_before"] < raw["last_clock"]
+                ))
+                or (raw["ordinal"] > lower and not raw["pending"]
+                    and (not raw["outcomes"]
+                         or raw["not_before"] < raw["last_clock"] + INTERVAL))):
+            raise RuntimeError("EXPLORE_FOLLOWUP_STATE_INVALID")
     group = raw["next_group"] if raw["pending"] else 1 - raw["next_group"]
     for index, row in enumerate(raw["outcomes"]):
         if (type(row) is not dict or set(row) != {
@@ -134,7 +180,8 @@ def cycle(profile, path, state, *, invoke, clock=time.time,
     if state["pending"]:
         return {"status": "HOLD", "reason": "EXPLORE_INVESTIGATION_REQUIRED"}
     now = _stamp(clock, state["last_clock"])
-    if state["ordinal"] >= INITIAL_MAX_CYCLES:
+    _, upper = bounds(profile)
+    if state["ordinal"] >= upper:
         return {
             "status": "HOLD", "reason": "EXPLORE_BUDGET_EXHAUSTED",
             "reserved_requests": state["ordinal"] * SEARCHAPI_CYCLE_RESERVATION,
@@ -142,6 +189,7 @@ def cycle(profile, path, state, *, invoke, clock=time.time,
         }
     if now < state["not_before"]:
         return {"status": "HOLD", "reason": "EXPLORE_COOLDOWN"}
+    profile.validate_time(datetime.fromtimestamp(now, UTC))
     group = state["next_group"]
     work = {**state, "ordinal": state["ordinal"] + 1, "pending": True,
             "last_clock": now, "outcomes": []}
@@ -189,7 +237,7 @@ def cycle(profile, path, state, *, invoke, clock=time.time,
     persist(path, final)
     budget = {
         "reserved_requests": final["ordinal"] * SEARCHAPI_CYCLE_RESERVATION,
-        "remaining_cycles": INITIAL_MAX_CYCLES - final["ordinal"],
+        "remaining_cycles": upper - final["ordinal"],
     }
     if rate:
         return {"status": "HOLD", "reason": "RATE_LIMITED",
@@ -216,14 +264,128 @@ def _read_record(path):
         return base._json(base._bounded(stream))
 
 
+def _verify_issuance(profile):
+    path = base.CONTROL / ISSUANCE_NAME
+    if followup(profile) is None:
+        if os.path.lexists(path):
+            raise RuntimeError("EXPLORE_FOLLOWUP_ALREADY_ISSUED")
+        return
+    validate_issuance(_read_record(path), profile, _digest(asdict(profile)))
+
+
+def _check_journal(profile, ordinal, *, initializing=False):
+    # Protected existing journal: no schema/data edits or new journal.
+    # A future batch must never have been attempted in this target.
+    first = 1 if initializing else ordinal + 1
+    _, upper = bounds(profile)
+    ids = [
+        field_batch_id(root, slot)
+        for slot in range(first, upper + 1)
+        for root in GROUPS[(slot - 1) % len(GROUPS)]
+    ]
+    journal = base.OperationalJournal(profile)
+    with journal._locked() as conn:
+        if conn.execute(
+            "SELECT 1 FROM attempts WHERE state IN "
+            "('STARTED','COMMIT_UNKNOWN') LIMIT 1"
+        ).fetchone():
+            raise RuntimeError("EXPLORE_FOLLOWUP_JOURNAL_UNRESOLVED")
+        if ids and conn.execute(
+            "SELECT 1 FROM attempts WHERE batch_id IN ("
+            + ",".join("?" for _ in ids) + ") LIMIT 1", ids,
+        ).fetchone():
+            raise RuntimeError("EXPLORE_FOLLOWUP_JOURNAL_COLLISION")
+
+
+def _write_issuance_once(path, value):
+    # Durable exclusive marker BEFORE state creation. A crash or missing
+    # state after this point is HOLD, not permission to provision again.
+    fd = os.open(
+        path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644,
+    )
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        os.fchmod(stream.fileno(), 0o644)
+        json.dump(value, stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _verify_reservations(profile, ordinal):
+    lower, upper = bounds(profile)
+    digest = _digest(asdict(profile))
+    for slot in range(lower + 1, upper + 1):
+        path = base.CONTROL / reservation_name(slot)
+        if slot <= ordinal:
+            validate_reservation(_read_record(path), profile, digest, slot)
+        elif os.path.lexists(path):
+            raise RuntimeError("EXPLORE_FOLLOWUP_RESERVATION_AHEAD")
+
+
+def _followup_persist(profile, path, value):
+    validate_state(value, profile)
+    current = validate_state(_read_record(path), profile)
+    _verify_issuance(profile)
+    _verify_reservations(profile, current["ordinal"])
+    ordinal = value["ordinal"]
+    if ordinal == current["ordinal"] + 1 and not current["pending"]:
+        if not value["pending"] or value["outcomes"]:
+            raise RuntimeError("EXPLORE_FOLLOWUP_RESERVATION_INVALID")
+        _write_issuance_once(
+            base.CONTROL / reservation_name(ordinal),
+            reservation(profile, _digest(asdict(profile)), ordinal),
+        )
+    elif ordinal != current["ordinal"] or not current["pending"]:
+        raise RuntimeError("EXPLORE_FOLLOWUP_STATE_TRANSITION_INVALID")
+    # If the reservation is durable but state replacement fails, the
+    # next entry detects the ahead marker and holds without requesting.
+    legacy.atomic_json(path, value)
+
+
+def _initialize_followup(profile, path, previous, now):
+    marker = base.CONTROL / ISSUANCE_NAME
+    slot_path = base.CONTROL / SLOT_NAME
+    if (followup(profile) is None or previous["pending"]
+            or os.path.lexists(path) or os.path.lexists(marker)
+            or (os.path.lexists(slot_path)
+                and _read_record(slot_path) != {"disabled": True})):
+        raise RuntimeError("EXPLORE_FOLLOWUP_INITIALIZE_BLOCKED")
+    state = validate_state(followup_state(profile, previous, now), profile)
+    if state["not_before"] >= utc(profile.valid_until).timestamp():
+        raise RuntimeError("EXPLORE_FOLLOWUP_WINDOW_TOO_SHORT")
+    _verify_reservations(profile, state["ordinal"])
+    _check_journal(profile, state["ordinal"], initializing=True)
+    _write_issuance_once(marker, issuance(profile, _digest(asdict(profile))))
+    legacy.atomic_json(slot_path, {"disabled": True}, 0o644)
+    legacy.atomic_json(path, state)
+
+
 def _issue(profile, ordinal, root, role):
     """Only the administrator under the shared control lock issues slots."""
-    if type(ordinal) is not int or not 1 <= ordinal <= INITIAL_MAX_CYCLES:
+    if not slot_allowed(profile, ordinal, root):
         raise RuntimeError("EXPLORE_BUDGET_EXHAUSTED")
     with _control_lock():
         if base._read_explore_profile() != profile:
             raise RuntimeError("EXPLORE_APPROVAL_CHANGED")
+        _verify_issuance(profile)
+        if followup(profile) is not None:
+            state = validate_state(
+                _read_record(base.CONTROL / STATE_NAME), profile,
+            )
+            _verify_reservations(profile, state["ordinal"])
+            if (not state["pending"] or state["ordinal"] != ordinal
+                    or _read_record(base.CONTROL / SLOT_NAME)
+                    != {"disabled": True}):
+                raise RuntimeError("EXPLORE_FOLLOWUP_SLOT_NOT_RESERVED")
         now = base.now_utc()
+        if followup(profile) is not None and now.timestamp() < max(
+            state["last_clock"], state["not_before"],
+        ):
+            raise RuntimeError("EXPLORE_FOLLOWUP_CLOCK_OR_COOLDOWN")
         expires = min(now + timedelta(minutes=15), utc(profile.valid_until))
         if expires - now < timedelta(seconds=CHILD_TIMEOUT):
             raise RuntimeError("EXPLORE_APPROVAL_TOO_SHORT")
@@ -292,7 +454,9 @@ def invoke_role(profile, ordinal, root, role, preview=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("initialize", "run"))
+    parser.add_argument(
+        "action", choices=("initialize", "initialize-followup", "check", "run"),
+    )
     args = parser.parse_args()
     try:
         if sys.platform != "linux" or os.geteuid() != 0:
@@ -312,6 +476,11 @@ def main():
                 )
                 if previous["pending"]:
                     raise RuntimeError("LEGACY_INVESTIGATION_REQUIRED")
+                if args.action == "initialize-followup":
+                    _initialize_followup(profile, path, previous, int(time.time()))
+                    print(json.dumps({"status": "INITIALIZED_NO_REQUESTS"}))
+                    return 0
+                _verify_issuance(profile)
                 if args.action == "initialize":
                     if os.path.lexists(path):
                         raise RuntimeError("EXPLORE_STATE_ALREADY_EXISTS")
@@ -323,10 +492,30 @@ def main():
                     print(json.dumps({"status": "INITIALIZED_NO_REQUESTS"}))
                     return 0
                 state = validate_state(_read_record(path), profile)
-                if int(time.time()) < previous["not_before"]:
+                now = _stamp(time.time, state["last_clock"])
+                if now < previous["not_before"]:
                     print(json.dumps({"status": "HOLD", "reason": "LEGACY_COOLDOWN"}))
                     return 2
-            result = cycle(profile, path, state, invoke=invoke_role)
+                if followup(profile) is not None:
+                    _verify_reservations(profile, state["ordinal"])
+                    if _read_record(base.CONTROL / SLOT_NAME) != {"disabled": True}:
+                        raise RuntimeError("EXPLORE_FOLLOWUP_SLOT_ACTIVE")
+                    _check_journal(profile, state["ordinal"])
+                if args.action == "check":
+                    _, upper = bounds(profile)
+                    if (state["pending"] or state["ordinal"] >= upper
+                            or now < state["not_before"]):
+                        print(json.dumps({"status": "HOLD", "reason": "NOT_DUE"}))
+                        return 2
+                    print(json.dumps({"status": "ELIGIBLE_NO_REQUESTS"}))
+                    return 0
+            if followup(profile) is None:
+                result = cycle(profile, path, state, invoke=invoke_role)
+            else:
+                result = cycle(
+                    profile, path, state, invoke=invoke_role,
+                    persist=lambda p, v: _followup_persist(profile, p, v),
+                )
         print(json.dumps(result))
         return 0 if result["status"] in {"COMPLETED", "PARTIAL"} else 2
     except Exception:

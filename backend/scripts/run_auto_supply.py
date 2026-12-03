@@ -23,6 +23,12 @@ from sqlalchemy.engine import URL, Connection
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.pool import NullPool
 
+from app.trend_collection.explore_followup_budget import (
+    APPROVAL_END,
+    FOLLOWUP_SCOPE,
+    FollowupBudget,
+    parse_budget,
+)
 from app.trend_collection.freshness_policy import validate_snapshot_freshness
 from app.trend_collection.godot_release_collector import (
     REPO,
@@ -166,11 +172,19 @@ class ApprovedProfile:
             raise SupplyBlocked("APPROVAL_OUTSIDE_VALIDITY")
 
 
+@dataclass(frozen=True, slots=True)
+class FollowupProfile(ApprovedProfile):
+    followup_budget: FollowupBudget
+
+
 def parse_profile(raw, now: datetime, *, explore=False) -> ApprovedProfile:
     """Schema/meaning check only. Trust comes from protected file + principal."""
     if type(raw) is not dict or raw.get("enabled") is not True:
         raise SupplyBlocked("OPERATION_DISABLED")
-    keys = set(ApprovedProfile.__dataclass_fields__)
+    # Only the explicit new Explore profile variant can carry a grant.
+    extended = explore and "followup_budget" in raw
+    profile_type = FollowupProfile if extended else ApprovedProfile
+    keys = set(profile_type.__dataclass_fields__)
     if set(raw) != keys | {"enabled", "profile_id", "policy_version"}:
         raise SupplyBlocked("APPROVAL_SCHEMA_MISMATCH")
     if raw["profile_id"] != PROFILE or raw["policy_version"] != VERSION:
@@ -189,11 +203,13 @@ def parse_profile(raw, now: datetime, *, explore=False) -> ApprovedProfile:
                     "source_id", "scope", "rights", "rights_ref",
                     "evidence_rights_ref", "game_rights_ref",
                 } or entry["source_id"] != EXPLORE_SOURCE_ID
-                    or entry["scope"] != EXPLORE_SCOPE
+                    or entry["scope"] != (
+                        FOLLOWUP_SCOPE if extended else EXPLORE_SCOPE
+                    )
                     or entry["rights"] != RIGHTS):
                 raise SupplyBlocked("SOURCE_SCOPE_NOT_APPROVED")
             approved.append(ApprovedSource(
-                EXPLORE_SOURCE_ID, EXPLORE_SCOPE, entry["rights_ref"],
+                EXPLORE_SOURCE_ID, entry["scope"], entry["rights_ref"],
                 evidence_rights_ref=entry["evidence_rights_ref"],
                 game_rights_ref=entry["game_rights_ref"],
             ))
@@ -243,7 +259,9 @@ def parse_profile(raw, now: datetime, *, explore=False) -> ApprovedProfile:
         ))
     values = {key: raw[key] for key in keys}
     values["sources"] = tuple(approved)
-    profile = ApprovedProfile(**values)
+    if extended:
+        values["followup_budget"] = parse_budget(values["followup_budget"])
+    profile = profile_type(**values)
     if (profile.environment not in {"local", "lightsail"}
             or type(profile.port) is not int or profile.port not in {3306, 3309}
             or not isinstance(profile.database, str)
@@ -281,6 +299,13 @@ def parse_profile(raw, now: datetime, *, explore=False) -> ApprovedProfile:
                 raise SupplyBlocked("APPROVAL_EVIDENCE_MISSING")
         if utc(profile.valid_until) - utc(profile.approved_at) > timedelta(days=28):
             raise SupplyBlocked("EXPLORE_APPROVAL_WINDOW_INVALID")
+        if extended and (
+            profile.environment != "lightsail"
+            or utc(profile.valid_until) > APPROVAL_END
+            or profile.followup_budget.wsl_not_before
+            >= utc(profile.valid_until).timestamp()
+        ):
+            raise SupplyBlocked("EXPLORE_FOLLOWUP_TARGET_OR_WINDOW_INVALID")
     profile.validate_time(now)
     return profile
 

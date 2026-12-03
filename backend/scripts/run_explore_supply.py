@@ -15,11 +15,18 @@ from pathlib import Path
 from time import monotonic
 from uuid import uuid4
 
+from app.trend_collection.explore_followup_budget import (
+    ISSUANCE_NAME,
+    followup,
+    reservation_name,
+    slot_allowed,
+    validate_issuance,
+    validate_reservation,
+)
 from app.trend_collection.godot_release_collector import RateLimited
 from app.trend_collection.publication_policy import _digest
 from app.trend_collection.searchapi_explore import (
     CATEGORIES,
-    INITIAL_MAX_CYCLES,
     Topic,
 )
 from app.trend_collection.searchapi_explore_adapter import (
@@ -52,8 +59,7 @@ class Slot:
 
 def parse_slot(raw, profile, role, now):
     if (type(raw) is not dict or set(raw) != set(Slot.__dataclass_fields__)
-            or type(raw["ordinal"]) is not int
-            or not 1 <= raw["ordinal"] <= INITIAL_MAX_CYCLES
+            or not slot_allowed(profile, raw["ordinal"], raw["root"])
             or type(raw["launcher_pid"]) is not int
             or not 1 < raw["launcher_pid"] < 2**31
             or type(raw["root"]) is not str or raw["root"] not in CATEGORIES
@@ -66,15 +72,35 @@ def parse_slot(raw, profile, role, now):
             or issued < utc(profile.approved_at)
             or expires > utc(profile.valid_until)):
         raise SupplyBlocked("EXPLORE_SLOT_EXPIRED")
+    grant = followup(profile)
+    if grant is not None and issued.timestamp() < grant.wsl_not_before:
+        raise SupplyBlocked("EXPLORE_FOLLOWUP_SLOT_BEFORE_COOLDOWN")
     profile.validate_time(now)
     return Slot(**raw)
 
 
 def _read_slot(profile, role):
+    marker = base.CONTROL / ISSUANCE_NAME
+    if followup(profile) is not None:
+        with base._root_file(marker) as stream:
+            validate_issuance(
+                base._json(base._bounded(stream)), profile, _digest(asdict(profile)),
+            )
+    elif os.path.lexists(marker):
+        raise SupplyBlocked("EXPLORE_FOLLOWUP_ALREADY_ISSUED")
     with base._root_file(base.CONTROL / "explore-slot.json") as stream:
-        return parse_slot(
+        slot = parse_slot(
             base._json(base._bounded(stream)), profile, role, base.now_utc(),
         )
+    if followup(profile) is not None:
+        with base._root_file(
+            base.CONTROL / reservation_name(slot.ordinal),
+        ) as stream:
+            validate_reservation(
+                base._json(base._bounded(stream)), profile,
+                _digest(asdict(profile)), slot.ordinal,
+            )
+    return slot
 
 
 def _assert_current(profile, slot):
