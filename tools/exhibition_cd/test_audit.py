@@ -93,20 +93,67 @@ class AuditTests(unittest.TestCase):
             a.verify_routes(fail)
 
     def test_image_identity(self):
-        r = SimpleNamespace(image_id="sha256:" + "a" * 64, manifest_digest="sha256:" + "b" * 64,
-                            revision="c" * 40)
+        from contract import Release
+        r = Release("c" * 40, "sha256:" + "b" * 64, "sha256:" + "a" * 64)
         image = {"Id": r.image_id, "Os": "linux", "Architecture": "amd64",
                  "RepoDigests": ["ghcr.io/trend-leader-capstoneproject/trend-leader-backend@" + r.manifest_digest],
                  "Config": {"Labels": {"org.opencontainers.image.revision": r.revision,
                                       "org.opencontainers.image.source": "https://github.com/Trend-Leader-capstoneProject/feature"}}}
-        a.verify_local_image(image, r)
+        a.verify_local_image(image, r, "classic")
         for key, value in (("Id", r.manifest_digest), ("Architecture", "arm64"), ("RepoDigests", [])):
             with self.subTest(key=key), self.assertRaises(a.AuditHold):
-                a.verify_local_image(dict(image, **{key: value}), r)
+                a.verify_local_image(dict(image, **{key: value}), r, "classic")
 
         image["Config"]["Labels"].pop("org.opencontainers.image.source")
         with self.assertRaisesRegex(a.AuditHold, "IMAGE_SOURCE_MISMATCH"):
-            a.verify_local_image(image, r)
+            a.verify_local_image(image, r, "classic")
+
+    def test_containerd_identity_and_store_strict(self):
+        from contract import Release
+        r = Release("c" * 40, "sha256:" + "b" * 64, "sha256:" + "a" * 64)
+        info = {"Driver": "overlayfs", "DriverStatus": [["driver-type", "io.containerd.snapshotter.v1"]]}
+        self.assertEqual(a.image_store(info), "containerd")
+        self.assertEqual(a.image_store({"Driver": "overlay2",
+                                       "DriverStatus": [["Backing Filesystem", "extfs"]]}), "classic")
+        for bad in ({}, {"Driver": "overlayfs", "DriverStatus": []},
+                    {"Driver": "overlay2", "DriverStatus": info["DriverStatus"]},
+                    {"Driver": "overlayfs", "DriverStatus": info["DriverStatus"] * 2}):
+            with self.subTest(bad=bad), self.assertRaises(a.AuditHold):
+                a.image_store(bad)
+        image = {"Id": r.manifest_digest, "Os": "linux", "Architecture": "amd64",
+                 "RepoDigests": [r.image_ref], "Config": {"Labels": {
+                     "org.opencontainers.image.revision": r.revision,
+                     "org.opencontainers.image.source": "https://github.com/Trend-Leader-capstoneProject/feature"}}}
+        self.assertEqual(a.verify_local_image(image, r, "containerd").runtime_image_id, r.manifest_digest)
+        with self.assertRaises(a.AuditHold):
+            a.verify_local_image(dict(image, Id=r.config_digest), r, "containerd")
+        with self.assertRaises(a.AuditHold):
+            a.verify_local_image(image, r, "classic")
+
+    def test_resolver_checks_pinned_ref_and_exact_runtime_id(self):
+        import json
+        from unittest.mock import Mock, call
+        from contract import Release
+        r = Release("c" * 40, "sha256:" + "b" * 64, "sha256:" + "a" * 64)
+        inventory = Mock()
+        info = {"Driver": "overlayfs", "DriverStatus": [["driver-type", "io.containerd.snapshotter.v1"]]}
+        inventory.read_command.return_value = json.dumps(info)
+        image = {"Id": r.manifest_digest, "Os": "linux", "Architecture": "amd64",
+                 "RepoDigests": [r.image_ref], "Config": {"Labels": {
+                     "org.opencontainers.image.revision": r.revision,
+                     "org.opencontainers.image.source": "https://github.com/Trend-Leader-capstoneProject/feature"}}}
+        inventory.inspect.return_value = image
+        self.assertEqual(a.resolve_local_image(inventory, r).runtime_image_id, r.manifest_digest)
+        self.assertEqual(inventory.inspect.call_args_list, [
+            call("image", r.image_ref), call("image", r.manifest_digest)])
+        inventory.inspect.side_effect = [image, dict(image, RepoDigests=[])]
+        with self.assertRaisesRegex(a.AuditHold, "MANIFEST_MISMATCH"):
+            a.resolve_local_image(inventory, r)
+        inventory.inspect.side_effect = None
+        inventory.read_command.side_effect = [json.dumps(info), json.dumps({
+            "Driver": "overlay2", "DriverStatus": [["Backing Filesystem", "extfs"]]})]
+        with self.assertRaisesRegex(a.AuditHold, "IMAGE_STORE_DRIFT"):
+            a.resolve_local_image(inventory, r)
 
     def test_reader_source_drift(self):
         expected = {"/run/secrets/api_jwt_secret": "/protected/a", "/run/secrets/reader_password": "/protected/b"}

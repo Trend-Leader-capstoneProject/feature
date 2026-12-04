@@ -16,6 +16,7 @@ class GateTests(unittest.TestCase):
         self.inventory = Mock()
         self.inventory.NAMES = {"reader": "r", "auth": "a"}
         self.audit = Mock()
+        self.audit.resolve_local_image.return_value = SimpleNamespace(runtime_image_id="new", store="containerd")
         self.containers = {name: {"Id": char * 64, "Image": "old", "Config": {},
                                   "HostConfig": {}, "Mounts": [], "NetworkSettings": {},
                                   "State": {"Running": True, "StartedAt": "start"}}
@@ -34,7 +35,9 @@ class GateTests(unittest.TestCase):
         self.assertEqual(self.inventory.check.call_count, 2)
         self.assertEqual(self.inventory.check.call_args.args[0].image, "old")
         self.audit.check_service_evidence.assert_called_once_with("demo.example")
-        self.audit.verify_local_image.assert_called_once_with({}, self.release)
+        self.assertEqual(self.audit.resolve_local_image.call_count, 2)
+        self.audit.resolve_local_image.assert_called_with(self.inventory, self.release)
+        self.assertEqual(result["runtime_image_id"], "new")
 
     def test_verify_expected_image(self):
         self.collect("verify")
@@ -47,7 +50,7 @@ class GateTests(unittest.TestCase):
         self.audit.check_service_evidence.assert_not_called()
 
     def test_image_failure_stops(self):
-        self.audit.verify_local_image.side_effect = ValueError("synthetic")
+        self.audit.resolve_local_image.side_effect = ValueError("synthetic")
         with self.assertRaises(ValueError):
             self.collect()
         self.audit.check_service_evidence.assert_not_called()

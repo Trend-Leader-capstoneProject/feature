@@ -54,11 +54,22 @@ class OperatorService:
         self.release_raw = release_raw
         self.baseline = records.baseline(baseline_raw)
         self.release = records.release_record(release_raw)
-        require(self.baseline.image == LEGACY_IMAGE and self.release.image_id != LEGACY_IMAGE,
+        require(self.baseline.image == LEGACY_IMAGE and LEGACY_IMAGE not in
+                {self.release.config_digest, self.release.manifest_digest},
                 "UNSUPPORTED_FIRST_BASELINE")
         self.engine = engine
         self.proof = None
         self.approval = None
+        self.identity = None
+
+    def resolve_image(self, release):
+        require(release == self.release, "RELEASE_IDENTITY_BINDING")
+        identity = audit.resolve_local_image(preflight, release)
+        require(identity.release == release and identity.runtime_image_id != self.baseline.image,
+                "RELEASE_IDENTITY_BINDING")
+        require(self.identity is None or self.identity == identity, "RUNTIME_IDENTITY_DRIFT")
+        self.identity = identity
+        return identity
 
     def authorize(self, release, deployment_id, action):
         require(release == self.release and deployment_id == self.deployment_id,
@@ -77,6 +88,8 @@ class OperatorService:
                 "HOST_BASELINE")
         protected_check.check_db(self.baseline)
         self.check_supply()
+        if self.identity is not None:
+            self.resolve_image(release)
         return True
 
     def check_supply(self):
@@ -98,9 +111,10 @@ class OperatorService:
     def list_names(self):
         return self.engine.list_names()
 
-    def create(self, stage, old, release):
-        self.authorize(release, self.deployment_id, "apply")
-        return self.engine.create(stage, old, release)
+    def create(self, stage, old, identity):
+        self.authorize(identity.release, self.deployment_id, "apply")
+        require(self.identity is not None and identity == self.identity, "RUNTIME_IDENTITY_DRIFT")
+        return self.engine.create(stage, old, identity)
 
     def stop(self, cid):
         self.authorize(self.release, self.deployment_id, self.approval["action"])
@@ -132,7 +146,10 @@ class OperatorService:
 
     def preflight(self, release):
         protected_check.check_identity(self.baseline)
-        gate.collect("check", self.baseline, release, preflight, audit)
+        image = gate.collect("check", self.baseline, release, preflight, audit)
+        identity = self.resolve_image(release)
+        require(image["runtime_image_id"] == identity.runtime_image_id
+                and image["image_store"] == identity.store, "RUNTIME_IDENTITY_DRIFT")
         old = {role: self.engine.bind(role, getattr(self.baseline, role + "_id"))
                for role in cutover.ROLES}
         for role, value in old.items():
@@ -175,8 +192,8 @@ class OperatorService:
         return True
 
     def verify_final(self, release, old, new):
-        audit.verify_local_image(preflight.inspect("image", release.image_id), release)
-        result = self.verify_pair(new, release.image_id, "explore")
+        identity = self.resolve_image(release)
+        result = self.verify_pair(new, identity.runtime_image_id, "explore")
         self.authorize(release, self.deployment_id, "apply")
         return result
 
@@ -207,14 +224,14 @@ class OperatorService:
         self.proof = evidence.validate(evidence.read(self.deployment_id, "apply"),
                                        self.deployment_id, self.baseline_raw,
                                        self.release_raw, old_ids)
-        audit.verify_local_image(preflight.inspect("image", release.image_id), release)
+        identity = self.resolve_image(release)
         old = {}
         for role in cutover.ROLES:
             prior = self.engine.bind(role, old_ids[role])
             candidate = self.engine.bind(role, new_ids[role])
             require(prior["Image"] == self.baseline.image and preflight.fingerprint(prior) ==
                     getattr(self.baseline, role + "_fingerprint"), "RECOVERY_OLD_CONFIG")
-            verify_equivalent(prior, candidate, release)
+            verify_equivalent(prior, candidate, identity)
             old[role] = prior
         audit.verify_reader_sources(old["reader"], self.baseline.reader_sources)
         current = self.recovery_snapshot(old_ids, new_ids)

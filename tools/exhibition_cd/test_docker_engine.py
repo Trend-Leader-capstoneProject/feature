@@ -4,13 +4,14 @@ import unittest
 from unittest.mock import Mock, patch
 
 import docker_engine as de
-from contract import Hold, Release
+from contract import Hold, Release, RuntimeIdentity
 from cutover import names
 
 
 class EngineTests(unittest.TestCase):
     def setUp(self):
         self.release = Release("a" * 40, "sha256:" + "b" * 64, "sha256:" + "c" * 64)
+        self.identity = RuntimeIdentity(self.release, "classic")
         self.deployment_id = "1" * 32
         self.engine = de.DockerEngine(self.deployment_id)
         self.base, self.stage, self.retained = names("reader", self.deployment_id)
@@ -23,7 +24,7 @@ class EngineTests(unittest.TestCase):
 
     def test_payload_preserves_old_config(self):
         original = copy.deepcopy(self.old)
-        payload = de.create_payload(self.old, self.release)
+        payload = de.create_payload(self.old, self.identity)
         self.assertEqual(self.old, original)
         self.assertEqual(payload["Env"], original["Config"]["Env"])
         self.assertEqual(payload["Image"], self.release.image_id)
@@ -31,6 +32,12 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(payload["Labels"]["org.opencontainers.image.source"],
                          "https://github.com/Trend-Leader-capstoneProject/feature")
         self.assertEqual(payload["NetworkingConfig"]["EndpointsConfig"]["proxy"]["Aliases"], ["reader"])
+
+    def test_containerd_create_payload_uses_manifest_id(self):
+        identity = RuntimeIdentity(self.release, "containerd")
+        self.assertEqual(de.create_payload(self.old, identity)["Image"], self.release.manifest_digest)
+        with self.assertRaises(Hold):
+            de.create_payload(self.old, self.release)
 
     def test_reject_unbound_and_other_service(self):
         with patch.object(de, "command") as cmd:
@@ -62,7 +69,7 @@ class EngineTests(unittest.TestCase):
         response.status = 201
         response.read.return_value = json.dumps({"Id": "e" * 64, "Warnings": []}).encode()
         with patch.object(de, "UnixHTTP", return_value=conn):
-            cid = de.engine_create("1.50", self.stage, de.create_payload(self.old, self.release))
+            cid = de.engine_create("1.50", self.stage, de.create_payload(self.old, self.identity))
         self.assertEqual(cid, "e" * 64)
         args, kwargs = conn.request.call_args
         self.assertEqual(args[0], "POST")

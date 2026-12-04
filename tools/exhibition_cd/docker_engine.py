@@ -12,7 +12,7 @@ import socket
 import subprocess
 from urllib.parse import quote
 
-from contract import Hold, Release
+from contract import Hold, RuntimeIdentity
 from cutover import ROLES, names
 from gate import stable
 from staging_contract import endpoints, release_labels
@@ -50,12 +50,12 @@ class UnixHTTP(http.client.HTTPConnection):
         self.sock.connect(SOCKET)
 
 
-def create_payload(old, release):
-    require(type(release) is Release, "INVALID_RELEASE")
+def create_payload(old, identity):
+    require(type(identity) is RuntimeIdentity, "INVALID_RUNTIME_IDENTITY")
     config = copy.deepcopy(old["Config"])
     require(not {"HostConfig", "NetworkingConfig"} & set(config), "INVALID_CONFIG")
-    config["Image"] = release.image_id
-    config["Labels"] = release_labels(config.get("Labels"), release)
+    config["Image"] = identity.runtime_image_id
+    config["Labels"] = release_labels(config.get("Labels"), identity.release)
     config["HostConfig"] = copy.deepcopy(old["HostConfig"])
     config["NetworkingConfig"] = {"EndpointsConfig": endpoints(old)}
     return config
@@ -129,14 +129,14 @@ class DockerEngine:
     def list_names(self):
         return command("ps", "-a", "--format", "{{.Names}}").splitlines()
 
-    def create(self, stage, old, release):
+    def create(self, stage, old, identity):
         role = self.bound.get(old["Id"])
         require(role in ROLES and stage == names(role, self.deployment_id)[1],
                 "UNAPPROVED_STAGE")
         require(stable(old, self.inspect(old["Id"])) and stage not in self.list_names(),
                 "CREATE_BASELINE_DRIFT")
         version = command("version", "--format", "{{.Server.APIVersion}}").strip()
-        cid = engine_create(version, stage, create_payload(old, release))
+        cid = engine_create(version, stage, create_payload(old, identity))
         require(cid not in self.bound, "DUPLICATE_CREATED_ID")
         self.bind(role, cid)
         return cid

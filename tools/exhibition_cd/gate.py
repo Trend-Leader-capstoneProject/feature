@@ -32,7 +32,8 @@ def stable(before, after):
 def collect(mode, baseline, release, inventory, audit):
     """Inputs are trusted operator values, not a release approval or SSH request."""
     require(mode in {"check", "verify"}, "INVALID_MODE")
-    expected_image = baseline.image if mode == "check" else release.image_id
+    identity = audit.resolve_local_image(inventory, release)
+    expected_image = baseline.image if mode == "check" else identity.runtime_image_id
     args = SimpleNamespace(image=expected_image,
                            reader_fingerprint=baseline.reader_fingerprint,
                            auth_fingerprint=baseline.auth_fingerprint)
@@ -40,13 +41,14 @@ def collect(mode, baseline, release, inventory, audit):
               for role, name in inventory.NAMES.items()}
     inventory.check(args)
     audit.verify_reader_sources(before["reader"], baseline.reader_sources)
-    audit.verify_local_image(inventory.inspect("image", release.image_id), release)
     audit.check_service_evidence(baseline.https_host)
     inventory.check(args)
     for role, name in inventory.NAMES.items():
         after = snapshot(inventory, name)
         require(stable(before[role], after), "RUNTIME_DRIFT_" + role.upper())
+    require(audit.resolve_local_image(inventory, release) == identity, "IMAGE_IDENTITY_DRIFT")
     return {"status": "READ_ONLY_EVIDENCE_PASS", "mode": mode,
+            "image_store": identity.store, "runtime_image_id": identity.runtime_image_id,
             "deployment_ready": False, "release_authorized": False}
 
 
