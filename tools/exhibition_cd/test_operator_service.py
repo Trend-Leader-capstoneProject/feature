@@ -6,7 +6,7 @@ from unittest.mock import patch, Mock
 
 import deployment_evidence as evidence
 import operator_service as service
-from contract import Hold
+from contract import Hold, RuntimeIdentity
 import test_cutover
 import test_protected_check
 from preservation import TABLES
@@ -122,11 +122,20 @@ class ServiceTests(unittest.TestCase):
 
     def test_data_drift_rejects_final(self):
         self.ops.proof = {"tables": {"trends": {"digest": "a"}}}
-        with patch.object(service.audit, "verify_local_image"), \
-             patch.object(service.preflight, "inspect"), \
+        with patch.object(service.audit, "resolve_local_image",
+                          return_value=RuntimeIdentity(self.ops.release, "containerd")), \
              patch.object(self.ops, "verify_pair", side_effect=Hold("TREND_DATA_DRIFT")):
             with self.assertRaisesRegex(Hold, "TREND_DATA_DRIFT"):
                 self.ops.verify_final(self.ops.release, {}, {})
+
+    def test_runtime_identity_cannot_change_during_operation(self):
+        classic = RuntimeIdentity(self.ops.release, "classic")
+        containerd = RuntimeIdentity(self.ops.release, "containerd")
+        with patch.object(service.audit, "resolve_local_image", side_effect=[classic, containerd]):
+            self.assertEqual(self.ops.resolve_image(self.ops.release), classic)
+            with self.assertRaisesRegex(Hold, "RUNTIME_IDENTITY_DRIFT"):
+                self.ops.resolve_image(self.ops.release)
+        self.engine.create.assert_not_called()
 
     def test_recovery_explore_data_blocks_before_mutation(self):
         old = {"reader": "a" * 64, "auth": "b" * 64}

@@ -2,7 +2,7 @@
 
 import re
 
-from contract import Hold, RELEASE_SOURCE, host_value_equal
+from contract import Hold, RELEASE_SOURCE, RuntimeIdentity, host_value_equal
 
 
 def require(ok, reason):
@@ -25,7 +25,7 @@ def mounts(container):
                    m["RW"], m.get("Propagation")) for m in container["Mounts"])
 
 
-def verify_staged(old, new, release, stage_name):
+def verify_staged(old, new, identity, stage_name):
     """Full v2 runtime-equivalence check before starting a new container.
 
     Inputs must be trusted Engine inspect observations, never raw SSH payloads.
@@ -40,7 +40,7 @@ def verify_staged(old, new, release, stage_name):
             and state.get("StartedAt") == "0001-01-01T00:00:00Z"
             and type(new.get("RestartCount")) is int and new["RestartCount"] == 0,
             "STAGE_NOT_NEVER_STARTED")
-    return verify_equivalent(old, new, release)
+    return verify_equivalent(old, new, identity)
 
 
 def release_labels(old_labels, release):
@@ -49,10 +49,12 @@ def release_labels(old_labels, release):
             "org.opencontainers.image.source": RELEASE_SOURCE}
 
 
-def verify_equivalent(old, new, release):
+def verify_equivalent(old, new, identity):
     """Compare configuration independent of the container lifecycle state."""
-    require(new["Image"] == release.image_id and new["Config"]["Image"] == release.image_id,
-            "STAGE_IMAGE_MISMATCH")
+    require(type(identity) is RuntimeIdentity, "INVALID_RUNTIME_IDENTITY")
+    require(new["Image"] == identity.runtime_image_id
+            and new["Config"]["Image"] == identity.runtime_image_id, "STAGE_IMAGE_MISMATCH")
+    release = identity.release
     a, b = old["Config"], new["Config"]
     for key in set(a) | set(b):
         if key in {"Image", "Labels"}:

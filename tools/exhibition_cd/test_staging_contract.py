@@ -1,13 +1,14 @@
 import copy
 import unittest
 
-from contract import Hold, Release
+from contract import Hold, Release, RuntimeIdentity
 from staging_contract import verify_staged
 
 
 class StagingTests(unittest.TestCase):
     def setUp(self):
         self.release = Release("a" * 40, "sha256:" + "b" * 64, "sha256:" + "c" * 64)
+        self.identity = RuntimeIdentity(self.release, "classic")
         self.old = {"Id": "d" * 64, "Name": "/reader", "Image": "old",
                     "State": {"Running": True}, "Config": {"Image": "old",
                     "Env": ["A=synthetic", "B=synthetic"], "Labels": {"role": "reader"}},
@@ -26,11 +27,20 @@ class StagingTests(unittest.TestCase):
         self.new["NetworkSettings"]["Networks"]["proxy"]["IPAddress"] = ""
 
     def verify(self):
-        return verify_staged(self.old, self.new, self.release, "stage")
+        return verify_staged(self.old, self.new, self.identity, "stage")
 
     def test_expected_defaults_and_env_order(self):
         self.new["Config"]["Env"].reverse()
         self.assertEqual(self.verify(), "e" * 64)
+
+    def test_containerd_stage_uses_manifest_id(self):
+        self.identity = RuntimeIdentity(self.release, "containerd")
+        self.new["Image"] = self.identity.runtime_image_id
+        self.new["Config"]["Image"] = self.identity.runtime_image_id
+        self.assertEqual(self.verify(), "e" * 64)
+        self.new["Config"]["Image"] = self.release.config_digest
+        with self.assertRaisesRegex(Hold, "STAGE_IMAGE_MISMATCH"):
+            self.verify()
 
     def test_started_or_wrong_id_rejected(self):
         self.new["State"]["StartedAt"] = "later"

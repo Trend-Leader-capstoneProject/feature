@@ -43,7 +43,7 @@ def check_identity(baseline):
 def collect(baseline, release):
     """Read-only evidence; local release image must have been separately pulled."""
     check_identity(baseline)
-    gate.collect("check", baseline, release, preflight, audit)
+    image = gate.collect("check", baseline, release, preflight, audit)
     started = time.monotonic()
     before = preservation.capture()
     preservation.require_legacy_safe(before)
@@ -59,6 +59,7 @@ def collect(baseline, release):
             time.monotonic() - started < 30, "VISIBILITY_WINDOW_DRIFT")
     check_identity(baseline)
     return {"status": "PROTECTED_READ_ONLY_EVIDENCE_PASS",
+            "image_store": image["image_store"], "runtime_image_id": image["runtime_image_id"],
             "stored_trends": before["tables"]["trends"]["count"],
             "legacy_visible": len(before["legacy"]),
             "candidate_policy_visible": len(before["explore"]),

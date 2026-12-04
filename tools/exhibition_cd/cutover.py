@@ -8,7 +8,7 @@ permission to retry. No automatic rollback or container deletion.
 import re
 from pathlib import Path
 
-from contract import Hold
+from contract import Hold, RuntimeIdentity
 from deployment_guard import deployment_lock, fresh_deployment, require_clear_journals
 from gate import stable
 from journal_contract import Entry, TERMINAL
@@ -68,6 +68,8 @@ def apply(release, deployment_id, lock_path, directory, ops):
     path = journal_path(directory, deployment_id)
     with fresh_deployment(lock_path, directory, lambda p: JournalStore(p).read()):
         authorize(ops, release, deployment_id, "apply")
+        identity = ops.resolve_image(release)
+        require(type(identity) is RuntimeIdentity and identity.release == release, "RELEASE_IDENTITY_BINDING")
         old = ops.preflight(release)
         require(set(old) == set(ROLES), "BASELINE_ROLES")
         for role in ROLES:
@@ -87,9 +89,9 @@ def apply(release, deployment_id, lock_path, directory, ops):
                 base, stage, rollback = names(role, deployment_id)
                 require(stable(old[role], expect(ops, old[role]["Id"], base, True)),
                         "BASELINE_DRIFT")
-                cid = ops.create(stage, old[role], release)
+                cid = ops.create(stage, old[role], identity)
                 created = expect(ops, cid, stage, False)
-                new[role] = verify_staged(old[role], created, release, stage)
+                new[role] = verify_staged(old[role], created, identity, stage)
             # Both stages must exist and pass before the first old API is stopped.
             entry = store.append(entry, "STAGED", staged_ids=tuple(new[r] for r in ROLES))
             for role in ROLES:
@@ -98,7 +100,7 @@ def apply(release, deployment_id, lock_path, directory, ops):
                 entry = store.append(entry, role.upper() + "_INTENT")
                 authorize(ops, release, deployment_id, "apply")
                 require(stable(old[role], expect(ops, cid, base, True)), "BASELINE_DRIFT")
-                verify_staged(old[role], expect(ops, new[role], stage, False), release, stage)
+                verify_staged(old[role], expect(ops, new[role], stage, False), identity, stage)
                 require(rollback not in ops.list_names(), "RESERVED_NAME_EXISTS")
                 ops.stop(cid)
                 expect(ops, cid, base, False)
@@ -108,13 +110,13 @@ def apply(release, deployment_id, lock_path, directory, ops):
                 expect(ops, new[role], base, False)
                 ops.start(new[role])
                 running = expect(ops, new[role], base, True)
-                verify_equivalent(old[role], running, release)
+                verify_equivalent(old[role], running, identity)
                 require(ops.verify_role(role, new[role], release) is True, "ROLE_VERIFY_FAILED")
                 entry = store.append(entry, role.upper() + "_VERIFIED")
             for role in ROLES:
                 base, stage, rollback = names(role, deployment_id)
                 expect(ops, old[role]["Id"], rollback, False)
-                verify_equivalent(old[role], expect(ops, new[role], base, True), release)
+                verify_equivalent(old[role], expect(ops, new[role], base, True), identity)
             authorize(ops, release, deployment_id, "apply")
             require(ops.verify_final(release, old, new) is True, "FINAL_VERIFY_FAILED")
             entry = store.append(entry, "FINAL_VERIFIED")
@@ -146,6 +148,8 @@ def rollback(release, deployment_id, lock_path, directory, ops, *, completed=Fal
                 "STAGE_IDS_UNRESOLVED")
         old_ids = {"reader": entry.old_reader, "auth": entry.old_auth}
         new_ids = {"reader": entry.new_reader, "auth": entry.new_auth}
+        identity = ops.resolve_image(release)
+        require(type(identity) is RuntimeIdentity and identity.release == release, "RELEASE_IDENTITY_BINDING")
         require(ops.recovery_preflight(release, entry) is True, "RECOVERY_PREFLIGHT_FAILED")
         # Validate every identity and allowed name before mutating either role.
         for role in ROLES:
@@ -163,7 +167,7 @@ def rollback(release, deployment_id, lock_path, directory, ops, *, completed=Fal
                 # Completed release may have a crashed/stopped API. Exact
                 # identity is required, but running is not a rollback precondition.
                 expect(ops, new_ids[role], base, candidate["State"]["Running"])
-            verify_equivalent(prior, candidate, release)
+            verify_equivalent(prior, candidate, identity)
         if entry.phase not in {"HOLD", "COMPLETED"}:
             entry = store.append(entry, "HOLD")
         entry = store.append(entry, "ROLLBACK_INTENT")

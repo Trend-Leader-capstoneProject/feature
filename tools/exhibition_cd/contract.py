@@ -4,6 +4,7 @@ import re
 from dataclasses import dataclass
 
 RELEASE_SOURCE = "https://github.com/Trend-Leader-capstoneProject/feature"
+RELEASE_IMAGE = "ghcr.io/trend-leader-capstoneproject/trend-leader-backend"
 
 
 class Hold(ValueError):
@@ -26,6 +27,34 @@ class Release:
                 r"sha256:[0-9a-f]{64}", value
             ):
                 raise Hold("INVALID_DIGEST")
+
+
+    @property
+    def config_digest(self):
+        """The v1 release JSON image_id is the published config digest."""
+        return self.image_id
+
+    @property
+    def image_ref(self):
+        return RELEASE_IMAGE + "@" + self.manifest_digest
+
+
+@dataclass(frozen=True)
+class RuntimeIdentity:
+    """Host-specific identity derived from a verified single-platform release."""
+
+    release: Release
+    store: str
+
+    def __post_init__(self):
+        if type(self.release) is not Release or self.store not in ("classic", "containerd"):
+            raise Hold("UNSUPPORTED_IMAGE_STORE")
+
+    @property
+    def runtime_image_id(self):
+        if self.store == "containerd":
+            return self.release.manifest_digest
+        return self.release.config_digest
 
 
 def host_value_equal(key, a, b):

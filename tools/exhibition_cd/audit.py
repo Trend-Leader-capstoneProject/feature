@@ -1,10 +1,11 @@
 """Read-only API and direct DB grant evidence; not deployment authorization."""
 
 import inspect
+import json
 import re
 import subprocess
 
-from contract import RELEASE_SOURCE
+from contract import RELEASE_SOURCE, RuntimeIdentity
 
 DB = "trend_leader_exhibition"
 REVISION = "d3a9f27c6b41"
@@ -157,12 +158,29 @@ def verify_routes(request):
                 "ANONYMOUS_AUTH_GATE")
 
 
-def verify_local_image(image, release):
-    """Validate local identity only; registry/CI authorization is separate."""
-    repository = "ghcr.io/trend-leader-capstoneproject/trend-leader-backend"
-    require(image.get("Id") == release.image_id, "IMAGE_ID_MISMATCH")
-    require(repository + "@" + release.manifest_digest in
-            (image.get("RepoDigests") or []), "MANIFEST_MISMATCH")
+def image_store(info):
+    """Recognize only the supported Engine storage configurations."""
+    require(type(info) is dict and type(info.get("DriverStatus")) is list,
+            "IMAGE_STORE_UNSUPPORTED")
+    rows = info["DriverStatus"]
+    require(all(type(row) is list and len(row) == 2 and
+                all(type(value) is str for value in row) for row in rows),
+            "IMAGE_STORE_UNSUPPORTED")
+    markers = [value for key, value in rows if key == "driver-type"]
+    if info.get("Driver") == "overlayfs" and markers == ["io.containerd.snapshotter.v1"]:
+        return "containerd"
+    if info.get("Driver") == "overlay2" and not markers and rows:
+        return "classic"
+    raise AuditHold("IMAGE_STORE_UNSUPPORTED")
+
+
+def verify_local_image(image, release, store):
+    """Validate host identity; config-to-manifest link comes from release evidence."""
+    identity = RuntimeIdentity(release, store)
+    require(image.get("Id") == identity.runtime_image_id, "IMAGE_ID_MISMATCH")
+    digests = image.get("RepoDigests")
+    require(type(digests) is list and all(type(value) is str for value in digests)
+            and release.image_ref in digests, "MANIFEST_MISMATCH")
     require(image.get("Os") == "linux" and image.get("Architecture") == "amd64",
             "IMAGE_PLATFORM_MISMATCH")
     labels = (image.get("Config") or {}).get("Labels") or {}
@@ -170,6 +188,25 @@ def verify_local_image(image, release):
             "IMAGE_REVISION_MISMATCH")
     require(labels.get("org.opencontainers.image.source") == RELEASE_SOURCE,
             "IMAGE_SOURCE_MISMATCH")
+    return identity
+
+
+def resolve_local_image(inventory, release):
+    """Inspect immutable repo digest and exact ID on the fixed local daemon."""
+    def store():
+        return image_store(json.loads(inventory.read_command([
+            "/usr/bin/docker", "--host", "unix:///var/run/docker.sock",
+            "info", "--format", '{"Driver":{{json .Driver}},"DriverStatus":{{json .DriverStatus}}}',
+        ])))
+
+    observed_store = store()
+    identity = verify_local_image(inventory.inspect("image", release.image_ref),
+                                  release, observed_store)
+    require(verify_local_image(inventory.inspect("image", identity.runtime_image_id),
+                               release, observed_store) == identity,
+            "IMAGE_IDENTITY_DRIFT")
+    require(store() == observed_store, "IMAGE_STORE_DRIFT")
+    return identity
 
 
 def verify_reader_sources(container, expected):

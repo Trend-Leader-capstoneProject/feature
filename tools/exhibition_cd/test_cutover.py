@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from contract import Hold, Release
+from contract import Hold, Release, RuntimeIdentity
 from cutover import apply, journal_path, names, rollback
 from journal_store import JournalStore
 from preflight import NAMES
@@ -14,6 +14,7 @@ class FakeEngine:
 
     def __init__(self, release):
         self.release = release
+        self.identity = RuntimeIdentity(release, "classic")
         self.events = []
         self.containers = {}
         self.allowed = True
@@ -42,17 +43,21 @@ class FakeEngine:
     def list_names(self):
         return [item["Name"][1:] for item in self.containers.values()]
 
+    def resolve_image(self, release):
+        return self.identity
+
     def preflight(self, release):
         return {role: self.inspect(name) for role, name in NAMES.items()}
 
-    def create(self, name, old, release):
+    def create(self, name, old, identity):
+        release = identity.release
         self.events.append(("create", name, self.journal.read().phase))
         cid = ("c" if "reader" in name else "d") * 64
         value = copy.deepcopy(old)
-        value.update(Id=cid, Name="/" + name, Image=release.image_id,
+        value.update(Id=cid, Name="/" + name, Image=identity.runtime_image_id,
                      State={"Running": False, "Status": "created",
                             "StartedAt": "0001-01-01T00:00:00Z"})
-        value["Config"]["Image"] = release.image_id
+        value["Config"]["Image"] = identity.runtime_image_id
         value["Config"]["Labels"]["org.opencontainers.image.revision"] = release.revision
         value["Config"]["Labels"]["org.opencontainers.image.source"] = "https://github.com/Trend-Leader-capstoneProject/feature"
         self.containers[cid] = value
@@ -122,6 +127,21 @@ class CutoverTests(unittest.TestCase):
                              "/" + names(role, self.deployment)[2])
         with self.assertRaises(Hold):
             self.rollback()
+
+    def test_containerd_apply_and_completed_rollback(self):
+        self.ops.identity = RuntimeIdentity(self.release, "containerd")
+        self.assertEqual(self.apply().phase, "COMPLETED")
+        for role in NAMES:
+            self.assertEqual(self.ops.inspect(NAMES[role])["Image"], self.release.manifest_digest)
+        self.assertEqual(rollback(self.release, self.deployment, self.lock,
+                                  self.directory, self.ops, completed=True).phase, "ROLLED_BACK")
+
+    def test_unbound_runtime_rejected_before_mutation(self):
+        self.ops.identity = RuntimeIdentity(Release("9" * 40, self.release.manifest_digest,
+                                                    self.release.config_digest), "containerd")
+        with self.assertRaisesRegex(Hold, "RELEASE_IDENTITY_BINDING"):
+            self.apply()
+        self.assertEqual(self.ops.events, [])
 
     def test_no_authorization_no_mutation(self):
         self.ops.allowed = False
