@@ -15,7 +15,10 @@ from urllib.parse import quote
 from contract import Hold, RuntimeIdentity
 from cutover import ROLES, names
 from gate import stable
-from staging_contract import endpoints, release_labels
+from staging_contract import (
+    PROFILE_TARGET, PROFILE_VOLUME, candidate_host_config, candidate_role, endpoints,
+    release_labels,
+)
 
 DOCKER = ("/usr/bin/docker", "--host", "unix:///var/run/docker.sock")
 SOCKET = "/var/run/docker.sock"
@@ -56,7 +59,7 @@ def create_payload(old, identity):
     require(not {"HostConfig", "NetworkingConfig"} & set(config), "INVALID_CONFIG")
     config["Image"] = identity.runtime_image_id
     config["Labels"] = release_labels(config.get("Labels"), identity.release)
-    config["HostConfig"] = copy.deepcopy(old["HostConfig"])
+    config["HostConfig"] = candidate_host_config(old)
     config["NetworkingConfig"] = {"EndpointsConfig": endpoints(old)}
     return config
 
@@ -82,6 +85,28 @@ def engine_create(version, stage, payload):
         raise Hold("ENGINE_CREATE_OUTCOME_UNCERTAIN") from None
     finally:
         conn.close()
+
+
+def verify_create_storage(old, identity):
+    """No implicit image volumes or creation of a missing profile volume."""
+    role = candidate_role(old)
+    candidate_host_config(old)
+    allowed = ({PROFILE_TARGET} if role == "auth" else
+               {"/run/secrets/api_jwt_secret", "/run/secrets/reader_password"})
+    rows = json.loads(command("image", "inspect", identity.runtime_image_id))
+    require(type(rows) is list and len(rows) == 1 and
+            rows[0].get("Id") == identity.runtime_image_id, "CREATE_IMAGE_DRIFT")
+    for config in (old["Config"], rows[0]["Config"]):
+        declared = config.get("Volumes")
+        require(declared is None or (type(declared) is dict and
+                set(declared) <= allowed), "UNEXPECTED_IMAGE_VOLUME")
+    if role == "auth":
+        rows = json.loads(command("volume", "inspect", PROFILE_VOLUME))
+        require(type(rows) is list and len(rows) == 1, "PROFILE_VOLUME_UNAVAILABLE")
+        volume = rows[0]
+        require(volume.get("Name") == PROFILE_VOLUME and volume.get("Driver") == "local"
+                and volume.get("Scope") == "local" and not volume.get("Options"),
+                "PROFILE_VOLUME_DRIVER_HOLD")
 
 
 class DockerEngine:
@@ -135,8 +160,10 @@ class DockerEngine:
                 "UNAPPROVED_STAGE")
         require(stable(old, self.inspect(old["Id"])) and stage not in self.list_names(),
                 "CREATE_BASELINE_DRIFT")
+        payload = create_payload(old, identity)
+        verify_create_storage(old, identity)
         version = command("version", "--format", "{{.Server.APIVersion}}").strip()
-        cid = engine_create(version, stage, create_payload(old, identity))
+        cid = engine_create(version, stage, payload)
         require(cid not in self.bound, "DUPLICATE_CREATED_ID")
         self.bind(role, cid)
         return cid
