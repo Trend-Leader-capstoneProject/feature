@@ -2,14 +2,15 @@ import copy
 import unittest
 
 from contract import Hold, Release, RuntimeIdentity
-from staging_contract import verify_staged
+from staging_contract import PROFILE_TARGET, PROFILE_VOLUME, verify_staged
+from preflight import NAMES
 
 
 class StagingTests(unittest.TestCase):
     def setUp(self):
         self.release = Release("a" * 40, "sha256:" + "b" * 64, "sha256:" + "c" * 64)
         self.identity = RuntimeIdentity(self.release, "classic")
-        self.old = {"Id": "d" * 64, "Name": "/reader", "Image": "old",
+        self.old = {"Id": "d" * 64, "Name": "/" + NAMES["reader"], "Image": "old",
                     "State": {"Running": True}, "Config": {"Image": "old",
                     "Env": ["A=synthetic", "B=synthetic"], "Labels": {"role": "reader"}},
                     "HostConfig": {"ReadonlyRootfs": True, "OomKillDisable": None},
@@ -40,6 +41,42 @@ class StagingTests(unittest.TestCase):
         self.assertEqual(self.verify(), "e" * 64)
         self.new["Config"]["Image"] = self.release.config_digest
         with self.assertRaisesRegex(Hold, "STAGE_IMAGE_MISMATCH"):
+            self.verify()
+
+    def auth_stage(self):
+        self.old["Name"] = "/" + NAMES["auth"]
+        mount = {"Type": "volume", "Name": PROFILE_VOLUME,
+                 "Destination": PROFILE_TARGET, "RW": True}
+        self.old["Mounts"] = [mount]
+        self.new["Mounts"] = [copy.deepcopy(mount)]
+        declaration = {"Type": "volume", "Source": PROFILE_VOLUME, "Target": PROFILE_TARGET}
+        self.old["HostConfig"]["Mounts"] = [declaration]
+        self.new["HostConfig"]["Mounts"] = [dict(declaration, VolumeOptions={"NoCopy": True})]
+
+    def test_auth_stage_requires_exact_nocopy_delta(self):
+        self.auth_stage()
+        self.assertEqual(self.verify(), "e" * 64)
+        self.new["HostConfig"]["Mounts"][0]["VolumeOptions"] = {"NoCopy": False}
+        with self.assertRaisesRegex(Hold, "STAGE_HOST_CONFIG_MISMATCH"):
+            self.verify()
+
+    def test_auth_stage_other_host_or_mount_drift_rejected(self):
+        self.auth_stage()
+        self.new["HostConfig"]["Mounts"][0]["Source"] = "other"
+        with self.assertRaisesRegex(Hold, "STAGE_HOST_CONFIG_MISMATCH"):
+            self.verify()
+        self.auth_stage()
+        self.new["HostConfig"]["Memory"] = 123
+        with self.assertRaisesRegex(Hold, "STAGE_HOST_CONFIG_MISMATCH"):
+            self.verify()
+        del self.new["HostConfig"]["Memory"]
+        self.new["Mounts"][0]["RW"] = False
+        with self.assertRaisesRegex(Hold, "STAGE_MOUNT_MISMATCH"):
+            self.verify()
+
+    def test_reader_no_nocopy_exception(self):
+        self.new["HostConfig"]["Mounts"] = [{"VolumeOptions": {"NoCopy": True}}]
+        with self.assertRaisesRegex(Hold, "STAGE_HOST_CONFIG_MISMATCH"):
             self.verify()
 
     def test_started_or_wrong_id_rejected(self):

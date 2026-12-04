@@ -7,6 +7,7 @@ from contract import Hold, Release, RuntimeIdentity
 from cutover import apply, journal_path, names, rollback
 from journal_store import JournalStore
 from preflight import NAMES
+from staging_contract import PROFILE_TARGET, PROFILE_VOLUME, candidate_host_config
 
 
 class FakeEngine:
@@ -31,6 +32,12 @@ class FakeEngine:
                 "RestartCount": 0,
             }
 
+        auth = self.containers["b" * 64]
+        auth["HostConfig"].update(Binds=None, Mounts=[
+            {"Type": "volume", "Source": PROFILE_VOLUME, "Target": PROFILE_TARGET}])
+        auth["Mounts"] = [{"Type": "volume", "Name": PROFILE_VOLUME,
+                           "Destination": PROFILE_TARGET, "RW": True}]
+
     def authorize(self, release, deployment_id, action):
         return self.allowed and release == self.release
 
@@ -54,6 +61,7 @@ class FakeEngine:
         self.events.append(("create", name, self.journal.read().phase))
         cid = ("c" if "reader" in name else "d") * 64
         value = copy.deepcopy(old)
+        value["HostConfig"] = candidate_host_config(old)
         value.update(Id=cid, Name="/" + name, Image=identity.runtime_image_id,
                      State={"Running": False, "Status": "created",
                             "StartedAt": "0001-01-01T00:00:00Z"})
@@ -135,6 +143,15 @@ class CutoverTests(unittest.TestCase):
             self.assertEqual(self.ops.inspect(NAMES[role])["Image"], self.release.manifest_digest)
         self.assertEqual(rollback(self.release, self.deployment, self.lock,
                                   self.directory, self.ops, completed=True).phase, "ROLLED_BACK")
+
+    def test_auth_nocopy_and_legacy_rollback_preserve_original_mount(self):
+        before = copy.deepcopy(self.ops.inspect(NAMES["auth"])["HostConfig"])
+        self.assertEqual(self.apply().phase, "COMPLETED")
+        candidate = self.ops.inspect(NAMES["auth"])
+        self.assertEqual(candidate["HostConfig"]["Mounts"][0]["VolumeOptions"], {"NoCopy": True})
+        self.assertEqual(rollback(self.release, self.deployment, self.lock,
+                                  self.directory, self.ops, completed=True).phase, "ROLLED_BACK")
+        self.assertEqual(self.ops.inspect(NAMES["auth"])["HostConfig"], before)
 
     def test_unbound_runtime_rejected_before_mutation(self):
         self.ops.identity = RuntimeIdentity(Release("9" * 40, self.release.manifest_digest,
