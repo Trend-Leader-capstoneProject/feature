@@ -4,8 +4,8 @@ import io
 import json
 from dataclasses import asdict
 from email.message import Message
-from urllib.error import HTTPError
 from unittest.mock import MagicMock, Mock
+from urllib.error import HTTPError
 
 import pytest
 

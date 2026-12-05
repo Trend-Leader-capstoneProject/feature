@@ -1,6 +1,10 @@
 """Synthetic R17-B behavior; no systemd, real HTTP or operational writes."""
 
+import hashlib
 import json
+import os
+import sqlite3
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -116,3 +120,50 @@ def test_result_validation_fails_closed(change):
               "http_attempts": 2, "retry_not_before": None}
     with pytest.raises(RuntimeError, match="PROBE_RESULT_INVALID"):
         probe.validate_result({**result, **change})
+
+
+def test_guard_failure_prevents_any_role_call():
+    invoke = Mock()
+    check = Mock(side_effect=RuntimeError("SLOT6_NOT_DUE"))
+    with pytest.raises(RuntimeError, match="SLOT6_NOT_DUE"):
+        probe.run_roles(invoke, check)
+    invoke.assert_not_called()
+
+
+@pytest.mark.parametrize("state", ["COMMITTED", "STARTED", "COMMIT_UNKNOWN"])
+def test_journal_readonly_and_unresolved_hold(tmp_path, state):
+    directory = tmp_path / "journal"
+    directory.mkdir(mode=0o700)
+    path = directory / "journal.sqlite3"
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        "CREATE TABLE identity (journal_id TEXT);"
+        "CREATE TABLE attempts (batch_id TEXT, attempt_id TEXT, "
+        "profile_id TEXT, policy_version TEXT, target TEXT, mode TEXT, "
+        "investigation_ref TEXT, state TEXT);"
+    )
+    conn.execute("INSERT INTO identity VALUES ('id')")
+    conn.execute(
+        "INSERT INTO attempts VALUES (?,?,?,?,?,?,?,?)",
+        ("old", "a", "profile", "version", "target", "AUTHORIZED_OPERATIONAL",
+         "a", state),
+    )
+    conn.commit()
+    conn.close()
+    path.chmod(0o600)
+    profile = SimpleNamespace(
+        writer_uid=os.getuid(), journal_device=path.stat().st_dev,
+        journal_inode=path.stat().st_ino, journal_id="id", target="target",
+    )
+    base = SimpleNamespace(JOURNAL_PATH=path, _root_directory=Mock(),
+                           PROFILE="profile", VERSION="version")
+    original = path.read_bytes()
+    if state == "COMMITTED":
+        assert probe.journal_snapshot(base, profile) == (
+            hashlib.sha256(original).hexdigest()
+        )
+    else:
+        with pytest.raises(RuntimeError, match="JOURNAL_UNRESOLVED_OR_INVALID"):
+            probe.journal_snapshot(base, profile)
+    assert path.read_bytes() == original
+    assert list(directory.iterdir()) == [path]

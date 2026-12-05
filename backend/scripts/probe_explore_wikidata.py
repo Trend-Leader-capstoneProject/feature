@@ -30,6 +30,28 @@ APPROVAL = "ONE_TOPIC_TWO_ROLES_MAX_FOUR_HTTP"
 RATE_REASONS = frozenset({
     "WIKIDATA_HTTP_429", "WIKIDATA_HTTP_503", "WIKIDATA_MAXLAG",
 })
+BLOCK_REASONS = frozenset({
+    "PROBE_BLOCKED", "PROBE_QUERY_SCOPE", "PROBE_REQUEST_CAP",
+    "PROBE_MAXLAG_CHANGED", "WIKIDATA_TIMEOUT", "WIKIDATA_NETWORK_ERROR",
+    "WIKIDATA_HTTP_403", "WIKIDATA_HTTP_503", "WIKIDATA_INVALID_JSON",
+    "WIKIDATA_API_ERROR", "WIKIDATA_RESPONSE_INVALID",
+    "WIKIDATA_RESPONSE_MEDIA_INVALID", "WIKIDATA_SEARCH_RESPONSE_INVALID",
+    "WIKIDATA_REDIRECT_BLOCKED", "WIKIDATA_UNEXPECTED_STATUS",
+    "WIKIDATA_RESPONSE_TOO_LARGE",
+})
+GUARD_REASONS = frozenset({
+    "UNPROTECTED_DIRECTORY", "UNPROTECTED_RUNTIME_ENTRY",
+    "RUNTIME_FILE_INVALID", "RUNTIME_SIZE_INVALID", "RUNTIME_TREE_MISMATCH",
+    "PROBE_RESULT_INVALID", "SERVICE_NOT_IDLE", "JOURNAL_ANCHOR_MISMATCH",
+    "JOURNAL_SIDECAR_PRESENT", "JOURNAL_IDENTITY_OR_INTEGRITY",
+    "JOURNAL_UNRESOLVED_OR_INVALID", "JOURNAL_SLOT6_COLLISION",
+    "FOLLOWUP_TARGET_REQUIRED", "SLOT6_NOT_DUE", "ACTIVE_SLOT",
+    "PROTECTED_STATE_CHANGED", "APPROVAL_CHANGED", "ROLE_MISMATCH",
+    "PROBE_CHILD_BLOCKED", "ISOLATED_LINUX_REQUIRED", "UNPROTECTED_PROBE",
+    "ROLE_LAUNCH_REQUIRED", "OPERATOR_APPROVAL_REQUIRED",
+    "WIKIDATA_CONTACT_UNAVAILABLE", "WIKIDATA_CONTACT_SCOPE_INVALID",
+    "WIKIDATA_CONTACT_INVALID", "EXECUTION_PRINCIPAL_MISMATCH",
+})
 
 
 def require(condition, reason):
@@ -117,8 +139,10 @@ def probe_client(client):
             value = exc.retry_not_before
             if type(value) is int and 0 <= value <= 253402300799:
                 deadline = value
-    except Exception:
-        pass  # No raw exception, entity, query or contact in output.
+    except Exception as exc:
+        # Only fixed diagnostic codes, not raw exceptions or provider content.
+        if str(exc) in BLOCK_REASONS:
+            reason = str(exc)
     finally:
         client._request = original
     return {"status": status, "reason": reason, "phase": phase,
@@ -129,7 +153,7 @@ def validate_result(value):
     reasons = {
         "AVAILABLE": {"NONE"},
         "NO_CONFIRMED_MATCH": {"PROBE_MATCH_UNCONFIRMED"},
-        "BLOCKED": {"PROBE_BLOCKED"},
+        "BLOCKED": BLOCK_REASONS,
         "RATE_LIMITED": RATE_REASONS,
     }
     require(type(value) is dict and set(value) == {
@@ -262,7 +286,8 @@ def worker(base, role, digest, launcher):
     with base.approved_cycle(role, explore=True) as profile:
         require(profile.environment == "lightsail"
                 and _digest(asdict(profile)) == digest, "APPROVAL_CHANGED")
-        result = validate_result(probe_client(base._wikidata_client(role, explore=True)))
+        client = base._wikidata_client(role, explore=True)
+        result = validate_result(probe_client(client))
         require(base._read_explore_profile() == profile, "APPROVAL_CHANGED")
         print(json.dumps(result), flush=True)
 
@@ -337,8 +362,9 @@ def main():
         print(json.dumps({"status": "AVAILABLE_NO_SUPPLY" if available
                           else "HOLD_NO_SUPPLY"}))
         return 0 if available else 2
-    except Exception:
-        print('{"status":"HOLD_NO_SUPPLY","reason":"PROBE_GUARD_OR_CHILD_FAILED"}')
+    except Exception as exc:
+        reason = str(exc) if str(exc) in GUARD_REASONS else "PROBE_GUARD_OR_CHILD_FAILED"
+        print(json.dumps({"status": "HOLD_NO_SUPPLY", "reason": reason}))
         return 2
 
 
