@@ -335,10 +335,7 @@ def main():
                 "UNPROTECTED_PROBE")
         verify_runtime()
         sys.path.insert(0, str(BACKEND))
-        from scripts import (
-            explore_supply_control as control,
-            run_auto_supply as base,
-        )
+        from scripts import explore_supply_control as control, run_auto_supply as base
 
         if args.action == "worker":
             require(os.geteuid() != 0 and args.role in ROLES
