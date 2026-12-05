@@ -1,7 +1,9 @@
 """One role-local Wikidata request; no publication authority."""
 
 import json
+import math
 import re
+from email.utils import parsedate_to_datetime
 from http.client import HTTPException
 from time import monotonic, time
 from urllib.error import HTTPError, URLError
@@ -22,6 +24,25 @@ class WikidataRateLimited(SupplyBlocked):
     def __init__(self, reason, headers, now):
         super().__init__(reason)
         self.retry_not_before = retry_deadline(headers, now)
+        self.retry_after_seconds = _retry_after_seconds(headers, now)
+
+
+def _retry_after_seconds(headers, now):
+    """Diagnostic only; never change the deadline used for scheduling."""
+    raw = headers.get("Retry-After")
+    if not isinstance(raw, str) or len(raw) > 128:
+        return None
+    try:
+        if re.fullmatch(r"[0-9]{1,12}", raw):
+            seconds = int(raw)
+        else:
+            stamp = parsedate_to_datetime(raw)
+            if stamp is None or stamp.utcoffset() is None:
+                return None
+            seconds = max(0, math.ceil(stamp.timestamp() - now))
+        return seconds if 0 <= seconds <= 253402300799 else None
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -69,6 +90,7 @@ class WikidataClient:
             ProxyHandler({}), _NoRedirect(),
         )
         self._used = False
+        self.http_attempts = 0
 
     def get_entity(self, title: str) -> dict:
         if not valid_title(title):
@@ -94,6 +116,7 @@ class WikidataClient:
             method="GET",
         )
         deadline = monotonic() + TIMEOUT
+        self.http_attempts += 1
         try:
             with self._opener.open(request, timeout=TIMEOUT) as response:
                 headers = response.headers
