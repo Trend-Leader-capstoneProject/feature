@@ -1,4 +1,7 @@
 fastapi[standard]
+# OpenTelemetry 1.46.0 breaks FastAPI positional get_logger calls; fixed in 1.46.1.
+# https://github.com/open-telemetry/opentelemetry-python/pull/6018
+opentelemetry-api!=1.46.0
 uvicorn[standard]
 pydantic
 pydantic-settings
