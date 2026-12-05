@@ -363,7 +363,9 @@ def main():
                           else "HOLD_NO_SUPPLY"}))
         return 0 if available else 2
     except Exception as exc:
-        reason = str(exc) if str(exc) in GUARD_REASONS else "PROBE_GUARD_OR_CHILD_FAILED"
+        reason = (
+            str(exc) if str(exc) in GUARD_REASONS else "PROBE_GUARD_OR_CHILD_FAILED"
+        )
         print(json.dumps({"status": "HOLD_NO_SUPPLY", "reason": reason}))
         return 2
 
