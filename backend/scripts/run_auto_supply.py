@@ -56,6 +56,8 @@ from app.trend_collection.searchapi_interest import (
     WikidataRelatedInterestAdapter,
     WikidataRelatedInterestSnapshot,
 )
+from app.trend_collection.searchapi_interest_review_v2 import SCOPE as R20_SCOPE
+from app.trend_collection.searchapi_interest_snapshot_v2 import R20InterestSnapshot
 from app.trend_collection.searchapi_related_articles import (
     ArticleLinkRule,
     parse_article_rules,
@@ -177,13 +179,23 @@ class FollowupProfile(ApprovedProfile):
     followup_budget: FollowupBudget
 
 
-def parse_profile(raw, now: datetime, *, explore=False) -> ApprovedProfile:
+@dataclass(frozen=True, slots=True)
+class R20Profile(ApprovedProfile):
+    r20_budget_id: str
+    r20_mode: str
+
+
+def parse_profile(raw, now: datetime, *, explore=False, r20=False) -> ApprovedProfile:
     """Schema/meaning check only. Trust comes from protected file + principal."""
+    if explore and r20:
+        raise SupplyBlocked("APPROVAL_MODE_MISMATCH")
     if type(raw) is not dict or raw.get("enabled") is not True:
         raise SupplyBlocked("OPERATION_DISABLED")
     # Only the explicit new Explore profile variant can carry a grant.
     extended = explore and "followup_budget" in raw
-    profile_type = FollowupProfile if extended else ApprovedProfile
+    profile_type = R20Profile if r20 else (
+        FollowupProfile if extended else ApprovedProfile
+    )
     keys = set(profile_type.__dataclass_fields__)
     if set(raw) != keys | {"enabled", "profile_id", "policy_version"}:
         raise SupplyBlocked("APPROVAL_SCHEMA_MISMATCH")
@@ -192,12 +204,23 @@ def parse_profile(raw, now: datetime, *, explore=False) -> ApprovedProfile:
     sources = raw["sources"]
     if type(sources) is not list or not 1 <= len(sources) <= len(ADAPTERS):
         raise SupplyBlocked("SOURCE_SCOPE_NOT_APPROVED")
+    if r20 and len(sources) != 1:
+        raise SupplyBlocked("R20_EXCLUSIVE_SCOPE_REQUIRED")
     if explore and len(sources) != 1:
         raise SupplyBlocked("EXPLORE_EXCLUSIVE_SCOPE_REQUIRED")
     approved = []
     for entry in sources:
         if type(entry) is not dict:
             raise SupplyBlocked("SOURCE_SCOPE_NOT_APPROVED")
+        if r20:
+            if (set(entry) != {"source_id", "scope", "rights", "rights_ref"}
+                    or entry["source_id"] != INTEREST_SOURCE_ID
+                    or entry["scope"] != R20_SCOPE or entry["rights"] != RIGHTS):
+                raise SupplyBlocked("R20_SCOPE_NOT_APPROVED")
+            approved.append(ApprovedSource(
+                INTEREST_SOURCE_ID, R20_SCOPE, entry["rights_ref"],
+            ))
+            continue
         if explore:
             if (set(entry) != {
                     "source_id", "scope", "rights", "rights_ref",
@@ -306,6 +329,14 @@ def parse_profile(raw, now: datetime, *, explore=False) -> ApprovedProfile:
             >= utc(profile.valid_until).timestamp()
         ):
             raise SupplyBlocked("EXPLORE_FOLLOWUP_TARGET_OR_WINDOW_INVALID")
+    if r20 and (
+        profile.environment != "lightsail"
+        or type(profile.r20_budget_id) is not str
+        or re.fullmatch(r"[a-f0-9]{64}", profile.r20_budget_id) is None
+        or profile.r20_mode not in ("probe", "supply")
+        or utc(profile.valid_until) > APPROVAL_END
+    ):
+        raise SupplyBlocked("R20_APPROVAL_INVALID")
     profile.validate_time(now)
     return profile
 
@@ -507,8 +538,22 @@ def _read_explore_profile():
         return parse_profile(_json(_bounded(stream)), now_utc(), explore=True)
 
 
+def _read_r20_profile():
+    with _root_file(CONTROL / "approval.json") as stream:
+        return parse_profile(_json(_bounded(stream)), now_utc(), r20=True)
+
+
 def _assert_current(profile: ApprovedProfile, snapshot: PersistableSnapshot):
     # Defense in depth; the shared control lock, not this read, orders revocation.
+    if type(profile) is R20Profile or type(snapshot) is R20InterestSnapshot:
+        if type(profile) is not R20Profile or type(snapshot) is not R20InterestSnapshot:
+            raise SupplyBlocked("R20_SCOPE_NOT_APPROVED")
+        # Only the separate protected R20 role path can satisfy this check.
+        from scripts.r20_supply_roles import assert_write_current
+
+        assert_write_current(profile, snapshot)
+        validate_snapshot_freshness(profile, snapshot, now_utc())
+        return
     if _read_profile() != profile:
         raise SupplyBlocked("APPROVAL_CHANGED")
     now = now_utc()
