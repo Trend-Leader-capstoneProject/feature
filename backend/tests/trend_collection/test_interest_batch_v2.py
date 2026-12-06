@@ -229,3 +229,23 @@ def test_clock_reversal_holds():
     with pytest.raises(BatchBlocked, match="CLOCK_REVERSED"):
         collect_batch(client, {}, clock=lambda: next(times))
     assert client.calls == 1
+
+
+def test_handled_keys_rotate_without_extra_requests():
+    first = collect(row("가온 러닝화"), row("나래 운동화"))
+    key = first.preview["candidates"][0]["case_key"]
+    later = collect(row("가온 러닝화"), row("나래 운동화"),
+                    handled=frozenset({key}))
+    assert later.preview["candidates"][0]["query"] == "나래 운동화"
+    result = verify(later.preview, row("가온 러닝화"), row("나래 운동화"))
+    assert [item.query for item in result.verified] == ["나래 운동화"]
+    assert collect(row("가온 러닝화"), handled=frozenset({key})).preview is None
+
+
+@pytest.mark.parametrize("keys", [frozenset({"bad"}), {"a" * 64},
+                                  frozenset(f"{i:064x}" for i in range(26))])
+def test_invalid_handled_keys_no_request(keys):
+    client = Client(payload(row("가온 운동화")))
+    with pytest.raises(BatchBlocked, match="INVALID_HANDLED_KEYS"):
+        collect_batch(client, {}, clock=clock, handled=keys)
+    assert client.calls == 0
