@@ -34,6 +34,11 @@ from app.trend_collection.searchapi_interest import (
     _case_key,
 )
 from app.trend_collection.searchapi_interest_classifier import CATALOG_PAIRS
+from app.trend_collection.searchapi_interest_review_v2 import SCOPE as R20_SCOPE
+from app.trend_collection.searchapi_interest_snapshot_v2 import (
+    R20InterestSnapshot,
+    validate_r20_snapshot,
+)
 from app.trend_collection.searchapi_related_articles import validate_selected_articles
 from app.trend_collection.searchapi_supply_snapshot import (
     NEWS_WINDOW,
@@ -71,6 +76,12 @@ def validate_snapshot_freshness(profile, snapshot, now: datetime) -> None:
     if not isinstance(now, datetime) or now.utcoffset() is None:
         raise SupplyBlocked("INVALID_CLOCK")
     now = now.astimezone(timezone.utc)
+    if type(snapshot) is R20InterestSnapshot:
+        approved = profile.source(INTEREST_SOURCE_ID)
+        if approved.scope != R20_SCOPE or getattr(profile, "r20_mode", None) != "supply":
+            raise SupplyBlocked("R20_SCOPE_NOT_APPROVED")
+        validate_r20_snapshot(snapshot, now)
+        return
     if type(snapshot) is ContentSnapshot:
         source_id, scope = REPO, GODOT_SCOPE
         if (not isinstance(snapshot.candidate_identity, str)
