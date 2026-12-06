@@ -14,7 +14,7 @@ from app.trend_collection import (
     searchapi_interest_review_v2 as review,
 )
 
-VERSION = "interest-batch-review-1"
+VERSION = "interest-batch-review-2"
 PREVIEW_WINDOW = timedelta(minutes=10)
 HASH = re.compile(r"[a-f0-9]{64}\Z")
 
@@ -88,14 +88,20 @@ def _batch_ref(topics, keyword_trial):
         ),
         "preview_seconds": int(PREVIEW_WINDOW.total_seconds()),
         "intersection": "exact-preview-only-all-current-candidates",
+        "selection": "exclude-handled-then-specificity-provider-order",
     })
 
 
 def collect_batch(
     client: TrendingClient, topics: dict[str, candidate.Pair], *,
     clock: Callable[[], datetime], keyword_trial: bool = False,
+    handled: frozenset[str] = frozenset(),
 ) -> CollectedBatch:
     """One request via caller's role-local client; no reservation authority."""
+    if type(handled) is not frozenset or len(handled) > 25 or not all(
+        _hash(key) for key in handled
+    ):
+        raise BatchBlocked("INVALID_HANDLED_KEYS")
     ref = _batch_ref(topics, keyword_trial)
     before = _now(clock)
     payload = client.trending_now()
@@ -104,12 +110,20 @@ def collect_batch(
         raise BatchBlocked("CLOCK_REVERSED")
     comparison = _compare(payload, topics, now)
     chosen = _chosen(comparison, keyword_trial)
+    # Only previously confirmed committed/skipped keys are suppressed.
+    # Writer still verifies against the full fresh candidate set.
+    selected = []
+    for root in candidate.ROOT_ORDER:
+        options = [item for item in chosen.candidates
+                   if item.parent_code == root and item.case_key not in handled]
+        if options:
+            selected.append(min(options, key=lambda item: item.specificity))
     preview = None
-    if chosen.selected:
+    if selected:
         preview = {
             "scope": review.SCOPE, "policy_ref": ref,
             "observed_at_utc": now.isoformat(),
-            "candidates": [asdict(item) for item in chosen.selected],
+            "candidates": [asdict(item) for item in selected],
         }
     return CollectedBatch(comparison, preview)
 
