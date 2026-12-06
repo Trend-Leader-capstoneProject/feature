@@ -6,6 +6,7 @@ issue authority, bind credentials, or write production data itself.
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 
 from app.trend_collection import searchapi_interest_batch_v2 as batch
 from app.trend_collection.r20_supply_budget import BudgetLedger, BudgetState
@@ -115,7 +116,7 @@ def run_cycle(
 
 def apply_verified(
     verified: batch.VerifiedBatch, *, mode: str, check_current: Callable[[], None],
-    write_one: Callable,
+    write_one: Callable, clock: Callable[[], datetime],
 ) -> tuple[tuple[str, str], ...]:
     """Writer-local sequential outcomes; never write in a nonpublishing probe.
 
@@ -147,7 +148,13 @@ def apply_verified(
             continue
         try:
             check_current()
-            result = write_one(matches[key], verified.verified_at_utc)
+            now = batch._now(clock)
+            batch._preview_age(now, batch._stamp(verified.observed_at_utc))
+            if not batch._stamp(verified.verified_at_utc) <= now:
+                raise CycleBlocked("WRITER_CLOCK_REVERSED")
+            result = write_one(
+                matches[key], verified.observed_at_utc, verified.verified_at_utc,
+            )
             if result not in {"COMMITTED", "SKIP_EXISTING_RELEASE"}:
                 result = "HOLD"
         except Exception:
