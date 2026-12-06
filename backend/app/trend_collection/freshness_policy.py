@@ -78,7 +78,8 @@ def validate_snapshot_freshness(profile, snapshot, now: datetime) -> None:
     now = now.astimezone(timezone.utc)
     if type(snapshot) is R20InterestSnapshot:
         approved = profile.source(INTEREST_SOURCE_ID)
-        if approved.scope != R20_SCOPE or getattr(profile, "r20_mode", None) != "supply":
+        if (approved.scope != R20_SCOPE
+                or getattr(profile, "r20_mode", None) != "supply"):
             raise SupplyBlocked("R20_SCOPE_NOT_APPROVED")
         validate_r20_snapshot(snapshot, now)
         return
