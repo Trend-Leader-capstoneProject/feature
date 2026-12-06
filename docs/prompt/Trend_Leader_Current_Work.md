@@ -28,6 +28,12 @@
 - **FR-R18-A02/A03:** IGDB 관측 적격 48h/Preview 10분과 최대 30일 보존·조회 제한을 구분(R19 표현 검토); 동일 게임 재관측 Refresh는 보류, 기존 INSERT-only 유지.
 - **다음 설계:** R18-B는 기존 공급원 내 Wikidata 의존성 완화 가능성만 검토(정확한 개체 binding·분류·연령등급·권리·독립 재검증 유지); 안전한 대체 근거가 없으면 코드 변경 없이 종료. R18-C는 실제 운영 전환 필요 시에만 진행. 이후 R19-A/B/C 정보 계약·근거 연결·Android 품질 검증. R17/B-3 및 기존 보류 항목은 기존 승인 경계 유지. 이번 승인 범위는 설계/문서이며 실제 공급·DB/GRANT·배포·dev merge 미승인.
 
+## EXP-R18/R19 통합 설계 확정 (2026-12-06, 사용자 최종 승인)
+
+- dev 20e5e6fe1ba4ef0a756664288ec456a144fa6d25 (#151 통합), #150 R17 별도 유지. R18-A 승인 보존, R18-B 안전한 Wikidata 대체 미확보로 구현 없이 종료, R18-C는 실제 GAME 부족 및 Explore 종료 확인 후 별도 승인/FR-R18-A01/A04 해결 시에만 진행. R19-A/B/C 및 통합 Final Design Review 확정(FROZEN의 2026-12-06 부록 F01~F12). 신규 공급원·Coordinator·Cache/Batch·AI·대규모 DB/API 변경 제외.
+- 우선 구현: 기존 정확한 7개 일반 용어 gloss 조합에만 일반 검색 관심 주제 및 구체 인기 대상 미확인 안내, 최근 수집 문구, 목록 n(기존 index+1, 맞춤 순번 없음) 적용; 기존 검색·관측 요약·원문·이미지·관련 기사 gate 유지. 신규 공급 정책/API/DB 변경 없음. 최소 Frontend 및 회귀 검증 승인; CI/실기기 증거 확보 전 완료 아님. L3-B 실제 적격0, 현재 직접 연결 구현 보류.
+- 최종 실제 품질 평가: 과거 WSL Explore 신규9(Q1 7/Q2 2, Q2+22.2%) 기준선, 현재 Lightsail 데이터 아님. 시연 유효 고유 비DEMO 6분야 각1/권장2, Explore Q2+ 권장50%/Q3 권장1(필수 아님), 기존30 목표 미달 기록 보존. 최종 APK/Android Acceptance 및 실제 공급/조회 품질 OPEN. R15 유지, 일반 주제 일괄 제외·만료 연장·검증 완화 금지. #150 R17 실제 검사/B-3 별도 승인, 호스트 실측 우선. 운영·DB/GRANT·Timer·배포·dev merge 승인 아님.
+
 ## 이전 Lightsail CD 인수인계 — CD-04-06-FIX (2026-12-04, 역사적 기록)
 
 - #146 dev merge 2b3c6a7c5876d98906fa4c1318f939af85419c3a, actual push CI 47240692769 success (three jobs). User screenshot EXHIBITION_RELEASE_ENABLED=false, fixed-socket store/containerd runtime bare ID and RepoDigest PASS. Actual helper installation PROTECTED_INSTALL_PASS (16 modules, isolated import, revision directory /opt/trend-leader-exhibition-cd/2b3c6a7c5876d98906fa4c1318f939af85419c3a, existing lock preserved). User actual record/check report 2026-12-04T01:24:57.018858+00:00: PROTECTED_RECORDS_PASS and PROTECTED_READ_ONLY_EVIDENCE_PASS, 3 stored/legacy/candidate-policy-visible, maintenance disabled, approval absent, state empty. Baseline digest 11d7d20cfedc25ed00978798f2398c17ae20b62e0f2649969577869d4099dd44; release digest 4446db25234d027686dfecfc4645a17ef13a9fc5214bf43551ba76b2cebac230. Product revision 0ee1cefa, existing release #2 unchanged.

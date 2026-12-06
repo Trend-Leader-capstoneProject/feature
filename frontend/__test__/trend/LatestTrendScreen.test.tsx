@@ -248,11 +248,11 @@ describe("LatestTrendScreen", () => {
 
     expect(screen.getByText("Trend 103")).toBeTruthy();
 
-    expect(screen.getByText("#1")).toBeTruthy();
+    expect(screen.getByText("목록 1")).toBeTruthy();
 
-    expect(screen.getByText("#2")).toBeTruthy();
+    expect(screen.getByText("목록 2")).toBeTruthy();
 
-    expect(screen.getByText("#3")).toBeTruthy();
+    expect(screen.getByText("목록 3")).toBeTruthy();
 
     await fireEvent.press(
       screen.getByRole("button", {
