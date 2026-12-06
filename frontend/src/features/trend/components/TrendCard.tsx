@@ -59,7 +59,7 @@ function formatCollectedAt(value: string): string {
   const date = new Date(value);
 
   if (Number.isNaN(date.getTime())) {
-    return "최근 업데이트 시각을 확인할 수 없습니다.";
+    return "최근 수집 시각을 확인할 수 없습니다.";
   }
 
   const formatted = new Intl.DateTimeFormat("ko-KR", {
@@ -69,7 +69,7 @@ function formatCollectedAt(value: string): string {
     minute: "2-digit",
   }).format(date);
 
-  return `최근 업데이트 ${formatted}`;
+  return `최근 수집 ${formatted}`;
 }
 
 export function TrendCard({
@@ -93,7 +93,7 @@ export function TrendCard({
   return (
     <View style={styles.card}>
       {displayNumber !== undefined && (
-        <Text style={styles.displayNumber}>{`#${displayNumber}`}</Text>
+        <Text style={styles.displayNumber}>{`목록 ${displayNumber}`}</Text>
       )}
 
       <View style={styles.mainContent}>
@@ -103,7 +103,13 @@ export function TrendCard({
           </Text>
 
           {koreanGloss !== null && (
-            <Text style={styles.summary}>한국어 참고: {koreanGloss}</Text>
+            <>
+              <Text style={styles.summary}>한국어 참고: {koreanGloss}</Text>
+              <Text style={styles.summary}>일반 검색 관심 주제</Text>
+              <Text style={styles.summary}>
+                이 관측만으로는 구체적인 인기 대상을 확인할 수 없습니다.
+              </Text>
+            </>
           )}
 
           {trend.summary !== null && (
