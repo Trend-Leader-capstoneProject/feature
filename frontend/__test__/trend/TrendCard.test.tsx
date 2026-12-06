@@ -50,7 +50,7 @@ describe("TrendCard", () => {
       />,
     );
 
-    expect(screen.getByText("#3")).toBeTruthy();
+    expect(screen.getByText("목록 3")).toBeTruthy();
 
     expect(screen.getByText("AI 스마트폰 신제품 공개")).toBeTruthy();
 
@@ -62,7 +62,7 @@ describe("TrendCard", () => {
 
     expect(screen.getByText("IT/디지털 · 인공지능")).toBeTruthy();
 
-    expect(screen.getByText(/^최근 업데이트 /)).toBeTruthy();
+    expect(screen.getByText(/^최근 수집 /)).toBeTruthy();
   });
 
   test("화면 순번은 trend_id가 아니라 displayNumber를 사용한다", async () => {
@@ -76,9 +76,16 @@ describe("TrendCard", () => {
       />,
     );
 
-    expect(screen.getByText("#7")).toBeTruthy();
+    expect(screen.getByText("목록 7")).toBeTruthy();
 
-    expect(screen.queryByText("#999")).toBeNull();
+    expect(screen.queryByText("목록 999")).toBeNull();
+  });
+
+  test("잘못된 수집 시각은 기존 안전한 안내로 대체한다", async () => {
+    await render(<TrendCard onOpenSource={jest.fn()} trend={createTrend({
+      last_collected_at: "invalid",
+    })} />);
+    expect(screen.getByText("최근 수집 시각을 확인할 수 없습니다.")).toBeTruthy();
   });
 
   test("nullable Summary와 빈 Category를 Placeholder 없이 처리한다", async () => {
@@ -692,6 +699,8 @@ describe("TrendCard", () => {
       })} />);
       expect(screen.getByText(title)).toBeTruthy();
       expect(screen.getByText(`한국어 참고: ${gloss}`)).toBeTruthy();
+      expect(screen.getByText("일반 검색 관심 주제")).toBeTruthy();
+      expect(screen.getByText("이 관측만으로는 구체적인 인기 대상을 확인할 수 없습니다.")).toBeTruthy();
       await fireEvent.press(screen.getByRole("button", { name: "관련 뉴스 검색" }));
       await fireEvent.press(screen.getByRole("button", { name: "검색 관심도 보기" }));
       expect(onOpenSource.mock.calls).toEqual([
@@ -718,6 +727,8 @@ describe("TrendCard", () => {
     })} />);
     expect(screen.getByText(title)).toBeTruthy();
     expect(screen.queryByText(/^한국어 참고:/)).toBeNull();
+    expect(screen.queryByText("일반 검색 관심 주제")).toBeNull();
+    expect(screen.queryByText("이 관측만으로는 구체적인 인기 대상을 확인할 수 없습니다.")).toBeNull();
   });
 
   test.each([
@@ -734,6 +745,8 @@ describe("TrendCard", () => {
     })} />);
     expect(screen.getByText("Jacket")).toBeTruthy();
     expect(screen.queryByText(/^한국어 참고:/)).toBeNull();
+    expect(screen.queryByText("일반 검색 관심 주제")).toBeNull();
+    expect(screen.queryByText("이 관측만으로는 구체적인 인기 대상을 확인할 수 없습니다.")).toBeNull();
     expect(screen.queryByRole("button", { name: "검색 관심도 보기" })).toBeNull();
   });
 
@@ -742,6 +755,7 @@ describe("TrendCard", () => {
 
     // 맞춤 추천 목록에서는 순번을 표시하지 않는다.
     expect(screen.queryByText(/^#/)).toBeNull();
+    expect(screen.queryByText(/^목록 \d+$/)).toBeNull();
 
     // 순번 이외의 콘텐츠는 그대로 유지한다.
     expect(screen.getByText("AI 스마트폰 신제품 공개")).toBeTruthy();
