@@ -1,17 +1,58 @@
 """Reservation + Collector/Writer orchestration with synthetic role processes."""
 
+from datetime import datetime, timezone
 
 import pytest
-from test_interest_batch_v2 import collect, row, verify
-from test_r20_supply_budget import ANCHOR, APPROVAL, cycle
 
-from app.trend_collection.r20_supply_budget import BudgetBlocked, BudgetLedger
+from app.trend_collection.r20_supply_budget import (
+    BudgetAnchor,
+    BudgetBlocked,
+    BudgetLedger,
+)
 from app.trend_collection.r20_supply_cycle import (
     CycleBlocked,
     RateHold,
     apply_verified,
     run_cycle,
 )
+from app.trend_collection.searchapi_interest_batch_v2 import collect_batch, verify_batch
+
+ANCHOR = BudgetAnchor("a" * 64, "isolated", "b" * 32, 100)
+APPROVAL = "c" * 64
+NOW = datetime(2026, 12, 6, 12, tzinfo=timezone.utc)
+
+
+def row(query, category="beauty_and_fashion"):
+    return {"query": query, "categories": [category], "is_active": True,
+            "start_date": NOW.isoformat()}
+
+
+class Client:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def trending_now(self):
+        return {"search_parameters": {"engine": "google_trends_trending_now",
+                                      "geo": "KR", "time": "past_24_hours"},
+                "trends": list(self.rows)}
+
+
+def collect(*rows, **options):
+    return collect_batch(Client(rows), {}, clock=lambda: NOW, **options)
+
+
+def verify(preview, *rows, **options):
+    return verify_batch(Client(rows), preview, {}, clock=lambda: NOW, **options)
+
+
+def cycle(ledger, at, mode):
+    preview = collect(row("가온 운동화")).preview
+    key = preview["candidates"][0]["case_key"]
+    return run_cycle(
+        ledger, mode=mode, approval_ref=APPROVAL, clock=lambda: at,
+        check_current=lambda: None, invoke_collect=lambda *_: preview,
+        invoke_write=lambda *_: ((key, "VERIFIED_REVIEW"),),
+    )
 
 
 @pytest.fixture
