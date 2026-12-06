@@ -46,6 +46,11 @@ class ExploreDiagnostics:
     writer_mismatch: int = 0
     eligible: int = 0
     elapsed_ms: int = 0
+    wikidata_http_attempts: int = 0
+    wikidata_rate_phase: str = "NONE"
+    wikidata_rate_reason: str = "NONE"
+    wikidata_http_status: int | None = None
+    wikidata_retry_after_seconds: int | None = None
 
 
 def validate_diagnostics(raw):
@@ -94,10 +99,36 @@ def validate_diagnostics(raw):
     for total, reasons in breakdowns.items():
         for reason in reasons:
             limits[reason] = limits.get(total, 200)
-    for name in names - {"stage"}:
+    rate_status = {
+        "WIKIDATA_HTTP_429": 429, "WIKIDATA_HTTP_503": 503,
+        "WIKIDATA_MAXLAG": 200,
+    }
+    phase, reason = raw["wikidata_rate_phase"], raw["wikidata_rate_reason"]
+    status, retry = raw["wikidata_http_status"], raw["wikidata_retry_after_seconds"]
+    if (type(phase) is not str or type(reason) is not str
+            or phase not in {"NONE", "REVERSE_LOOKUP", "ENTITY_DETAIL"}
+            or reason not in {"NONE", *rate_status}):
+        raise ValueError("DIAGNOSTIC_INVALID")
+    if reason == "NONE":
+        if phase != "NONE" or status is not None or retry is not None:
+            raise ValueError("DIAGNOSTIC_INVALID")
+    elif (phase == "NONE" or type(status) is not int
+          or status != rate_status[reason]
+          or (retry is not None and (
+              type(retry) is not int or not 0 <= retry <= 253402300799))):
+        raise ValueError("DIAGNOSTIC_INVALID")
+    limits["wikidata_http_attempts"] = 16
+    for name in names - {
+        "stage", "wikidata_rate_phase", "wikidata_rate_reason",
+        "wikidata_http_status", "wikidata_retry_after_seconds",
+    }:
         value = raw[name]
         if type(value) is not int or not 0 <= value <= limits.get(name, 200):
             raise ValueError("DIAGNOSTIC_INVALID")
+    if (raw["wikidata_http_attempts"] > 2 * raw["evidence_attempted"]
+            or (phase == "REVERSE_LOOKUP" and raw["wikidata_http_attempts"] < 1)
+            or (phase == "ENTITY_DETAIL" and raw["wikidata_http_attempts"] < 2)):
+        raise ValueError("DIAGNOSTIC_INVALID")
     if raw["rising_attempted"] + raw["top_attempted"] != raw["evidence_attempted"]:
         raise ValueError("DIAGNOSTIC_INVALID")
     if any(sum(raw[reason] for reason in reasons) != raw[total]

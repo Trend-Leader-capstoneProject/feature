@@ -2,8 +2,14 @@
 
 > 2026-12-05 KST | AI-Led Delivery Mode | 비상업 대학 졸업작품 시연 전용(재평가 종료 또는 늦어도 2026-12-15 23:59 KST까지).
 > 최근 통합 기준: PR #142 최종 제품 merge 0ee1cefae6b775a8181885296de5dca60d0f6b8e (dev, push CI 47063276782 success); #144 CD merge eaeb4e10fa2c013520a1656730175f7b5dfc8df2 (dev); #145 release workflow registration 6ddecf30b8f81de93ab0dd2f7e767a8ccf3abce6 (main); #146 helper merge 2b3c6a7c5876d98906fa4c1318f939af85419c3a (dev, push CI 47240692769 success). 최신 HEAD는 재개 시 조회한다. #147 NoCopy 보완 통합 및 CD helper e7fd042c 실제 적용 완료; 제품 release #2 유지.
-> 현재 작업: Lightsail CD-01~11 운영 준비 완료(2026-12-05 02:57 KST 사용자 실측 CD11_ELIGIBLE_NO_REQUESTS). 제품 0ee1cefa / backend 309 blobs, API cutover COMPLETED seq8, Supply Runtime·Service·최소 GRANT·자격증명 검증, WSL 승인 철회 및 초기 4 cycle/24 선예약·Journal10 보존, Lightsail 후속 Profile/State v2 발급(ordinal4, 추가0/12, Journal2), 실제 공급 실행 미승인, Timer disabled. 다음: 공급원 재검증 구현 4편에서 A-3 Slot5 사전 재확인 및 별도 실행 승인, 실제 공급/저장/조회 평가, 이후 B-3 Slot6. 초기 WSL 신규9/30·Refresh3·FOOD/GAME0, R14/R15 코드/CI 완료 및 실제 개선 미검증; Level2/L3-A 코드/CI 및 Android 사용자 Acceptance 이력 유지. 기존 R11 Pilot1 종료, R13/R16/L3-B/L3-C 보류, 이미지/기사 및 STEP10 최종 APK/Android OPEN, DEMO HIDDEN DML 별도 승인, WSL 데이터 이전 HOLD. 실제 잔여46 사용자 보고 및 시연 예비12 미승인, 승인 만료 12/15 23:59 KST 유지.
+> 현재 작업: CD-01~11 완료 및 A-3(ordinal5) 실제 공급 RATE_LIMITED 중단(12/5 15:09:52 KST). 후속6/12 소비, 잔여 Slot6/B-3 보류, Credits45, Journal COMMITTED2/무결성 정상, slot disabled. EXP-R17-A/B 설계 승인 및 구현/자동 검증 진행. 배포 제품 0ee1cefa·보호 Runtime/Profile/State/Journal/Timer 보존, WSL 철회/초기24/24 유지. R18/R19 검토만, 실제 외부 검사/공급/배포/dev merge 별도 승인. 기존 R11 Pilot1 종료, R13/R16/L3-B/L3-C 보류, 이미지/기사·STEP10 APK/Android OPEN, DEMO HIDDEN DML 및 WSL 데이터 이전 별도/HOLD, 시연 예비12 미승인, 만료12/15 23:59 KST 유지.
 > 역할: 진행 상태 및 다음 작업의 인덱스. 승인 증거/설계 계약 자체를 대체하지 않음.
+
+## 최신 EXP-R17 인수인계 — A-3 RATE 중단 / Slot 6 보존 (2026-12-05, 이전 기록보다 우선)
+
+- 사용자 실측 A-3 15:08:59~15:09:52 KST: ExecCondition ELIGIBLE_NO_REQUESTS, DB_ENDPOINT_GUARD_PASS, IT_DIGITAL collect WIKIDATA RATE(35 discovered/6 conflict/24 classification_rejected/1 Top evidence attempt/0 eligible), Writer/GAME/ENT 미진입. Service exit2/HOLD, Scheduler ordinal5/group1/pending=false/rate_failures1/not_before1796494192(12/6 03:09:52 KST), slot disabled. 발급 및 slot5 예약 marker 존재, Journal quick_check ok/COMMITTED2 유지. 실제 Credits45(46→45), 추가6/12 및 누적30/36 선예약, 마지막 Slot6 미승인. 과거 A-2도 WIKIDATA 첫 후보 RATE, 정확한 원인/요청 단계 유실. 자동 재호출/환급/reset 금지.
+- 사용자 EXP-R17-A/B 상세 설계 승인: 기존 FROZEN 부록 및 코드/합성 테스트, 별도 비게시 고정 Boot 역검색+상세 collect/write 총 최대4 HTTP, 기존 cooldown 이후만, SearchApi0. R17-A 진단 개선은 보호 Runtime 미배포, R17-B는 실제 고정 배포본 재사용 standalone 도구. 기존 Runtime/Profile/State/Journal/Timer/Slot6 보존, 실제 검사/공급/배포/dev merge 별도 승인. R18/R19 검토만. 이 브랜치의 CI 및 실제 호스트 검사 아직 미확인; 이전 CD 및 실제 공급 이력을 반복하지 않는다.
+- 다음: exact R17 CI 및 Final Review → 별도 승인된 root-owned 도구 staging/check → 외부 비게시 검사 별도 승인 및 최대4 HTTP → 결과 기반 B-3 실행 여부 결정. Probe 성공은 공급 성공 보장 아님. 기존 최종 APK/Android 및 이미지·기사 실증 OPEN, 만료12/15 23:59 KST 유지.
 
 ## 최신 Lightsail CD 인수인계 — CD-01~11 운영 준비 완료 (2026-12-05, 이전 기록보다 우선)
 

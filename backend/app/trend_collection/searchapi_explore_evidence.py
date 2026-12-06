@@ -14,7 +14,7 @@ from app.trend_collection.searchapi_explore_adapter import (
 )
 from app.trend_collection.searchapi_explore_diagnostics import ExploreDiagnostics
 from app.trend_collection.supply_adapter import SupplyBlocked
-from app.trend_collection.wikidata_client import valid_title
+from app.trend_collection.wikidata_client import WikidataRateLimited, valid_title
 from app.trend_collection.wikidata_resolver import _category, _facts
 
 MAX_GAME_LOOKUPS = 5
@@ -347,10 +347,33 @@ class ExploreEvidenceResolver:
         self._attempts += 1
         self.diagnostics.stage = "WIKIDATA"
         client = self._wikidata_factory()
-        entity = (
-            client.find_topic(topic.topic_id, include_food_sitelinks=True)
-            if root == "FOOD" else client.find_topic(topic.topic_id)
-        )
+        try:
+            entity = (
+                client.find_topic(topic.topic_id, include_food_sitelinks=True)
+                if root == "FOOD" else client.find_topic(topic.topic_id)
+            )
+        except WikidataRateLimited as exc:
+            # Bounded diagnostics only; preserve the original HOLD exception.
+            count = getattr(client, "http_attempts", None)
+            reason = str(exc)
+            status = {
+                "WIKIDATA_HTTP_429": 429, "WIKIDATA_HTTP_503": 503,
+                "WIKIDATA_MAXLAG": 200,
+            }.get(reason)
+            if type(count) is int and count in {1, 2} and status is not None:
+                self.diagnostics.wikidata_rate_phase = (
+                    "REVERSE_LOOKUP" if count == 1 else "ENTITY_DETAIL"
+                )
+                self.diagnostics.wikidata_rate_reason = reason
+                self.diagnostics.wikidata_http_status = status
+                self.diagnostics.wikidata_retry_after_seconds = (
+                    exc.retry_after_seconds
+                )
+            raise
+        finally:
+            count = getattr(client, "http_attempts", None)
+            if type(count) is int and 0 <= count <= 2:
+                self.diagnostics.wikidata_http_attempts += count
         if entity is None:
             self.diagnostics.identity_rejected += 1
             self.diagnostics.identity_lookup_rejected += 1
