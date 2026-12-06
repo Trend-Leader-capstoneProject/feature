@@ -13,6 +13,18 @@ from app.trend_collection import (
 SCOPE = "SEARCHAPI_KR_INTEREST_CONTEXTUAL_V2"
 VERSION = "interest-response-review-v2-1"
 MAX_ROWS = 1024
+MAX_PENDING_SAMPLE = 10
+
+
+@dataclass(frozen=True, slots=True)
+class PendingEvidence:
+    """Transient diagnostic only; no resolver or publication authorization."""
+
+    query: str = field(repr=False)
+    case_key: str
+    started_at_utc: str
+    keyword_status: str
+    proposed_pair: candidate.Pair | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,6 +36,9 @@ class ReviewBatch:
     keyword_statuses: tuple[tuple[str, int], ...]
     candidates: tuple[candidate.ReviewCandidate, ...] = field(repr=False)
     selected: tuple[candidate.ReviewCandidate, ...] = field(repr=False)
+    pending_evidence_total: int = 0
+    pending_proposed_total: int = 0
+    pending_evidence: tuple[PendingEvidence, ...] = field(default=(), repr=False)
 
 
 def _query_group(row: object) -> str | None:
@@ -35,6 +50,19 @@ def _query_group(row: object) -> str | None:
     title = normalize_title(query)
     # Withhold both legacy casefold duplicates and normalized-title duplicates.
     return title.normalized_title.casefold() if title is not None else None
+
+
+def response_policy_ref(
+    topics: dict[str, candidate.Pair], *, keyword_trial: bool = False,
+) -> str:
+    return candidate._digest({
+        "scope": SCOPE, "version": VERSION, "max_rows": MAX_ROWS,
+        "candidate_policy": candidate.policy_ref(
+            topics, keyword_trial=keyword_trial,
+        ),
+        "duplicate_policy": "all-clean-raw-query-groups-normalized-casefold",
+        "news_token_required": False,
+    })
 
 
 def review_payload(
@@ -55,18 +83,14 @@ def review_payload(
     rows = payload["trends"]
     if len(rows) > MAX_ROWS:
         raise discovery.SearchApiDiscoveryError("V2_ROW_LIMIT")
-    ref = candidate._digest({
-        "scope": SCOPE, "version": VERSION, "max_rows": MAX_ROWS,
-        "candidate_policy": candidate.policy_ref(
-            topics, keyword_trial=keyword_trial,
-        ),
-        "duplicate_policy": "all-clean-raw-query-groups-normalized-casefold",
-        "news_token_required": False,
-    })
+    ref = response_policy_ref(topics, keyword_trial=keyword_trial)
     groups = Counter(key for row in rows if (key := _query_group(row)) is not None)
     outcomes: Counter[str] = Counter()
     keyword_statuses: Counter[str] = Counter()
     assessments: list[candidate.CandidateAssessment] = []
+    pending: list[PendingEvidence] = []
+    pending_proposed: list[PendingEvidence] = []
+    pending_total = proposed_total = 0
     for row in rows:
         diagnostics: Counter[str] = Counter()
         # For inactive/missing state, reuse the existing ended-trend handling.
@@ -99,9 +123,30 @@ def review_payload(
         assessments.append(assessment)
         outcomes[assessment.reason] += 1
         keyword_statuses[assessment.keywords.status] += 1
+        # Keep only a small, transient sample for the separate Evidence track.
+        # A proposal is not a verified entity, and conflicts cannot be routed.
+        if (
+            lead.possible_root_codes == {"ENTERTAINMENT"}
+            and assessment.direct.needs_evidence
+            and assessment.case_key is not None
+            and assessment.keywords.status in {
+                "PROPOSED", "NO_TYPE_CONTEXT", "UNAVAILABLE",
+            }
+        ):
+            pending_total += 1
+            proposed = assessment.keywords.status == "PROPOSED"
+            proposed_total += int(proposed)
+            bucket = pending_proposed if proposed else pending
+            if len(bucket) < MAX_PENDING_SAMPLE:
+                bucket.append(PendingEvidence(
+                    lead.query, assessment.case_key,
+                    lead.started_at_utc.isoformat(), assessment.keywords.status,
+                    assessment.keywords.proposed_pair,
+                ))
     return ReviewBatch(
         ref, len(rows), sum(count > 1 for count in groups.values()),
         tuple(sorted(outcomes.items())), tuple(sorted(keyword_statuses.items())),
         tuple(item.candidate for item in assessments if item.candidate is not None),
-        candidate.select_candidates(assessments),
+        candidate.select_candidates(assessments), pending_total, proposed_total,
+        tuple((pending_proposed + pending)[:MAX_PENDING_SAMPLE]),
     )
