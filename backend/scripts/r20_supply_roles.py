@@ -11,11 +11,11 @@ from contextlib import contextmanager
 from dataclasses import asdict
 
 from app.trend_collection import searchapi_interest_batch_v2 as batch
+from app.trend_collection.godot_release_collector import RateLimited
 from app.trend_collection.r20_supply_cycle import RateHold, apply_verified
 from app.trend_collection.searchapi_interest_candidate_v2 import _digest, policy_ref
 from app.trend_collection.searchapi_interest_snapshot_v2 import snapshot_from_candidate
 from app.trend_collection.supply_adapter import SupplyBlocked, bind_snapshot, utc
-from app.trend_collection.godot_release_collector import RateLimited
 from scripts import run_auto_supply as base
 
 SLOT_NAME = "r20-role.json"
