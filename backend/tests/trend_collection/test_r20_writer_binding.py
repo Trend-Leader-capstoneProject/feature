@@ -15,8 +15,7 @@ from app.trend_collection.searchapi_interest_snapshot_v2 import (
     snapshot_from_candidate,
 )
 from app.trend_collection.supply_adapter import SupplyBlocked
-from scripts import r20_supply_roles as roles
-from scripts import run_auto_supply as base
+from scripts import r20_supply_roles as roles, run_auto_supply as base
 
 NOW = datetime(2026, 12, 6, 12, tzinfo=timezone.utc)
 
