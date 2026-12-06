@@ -1,6 +1,6 @@
 """Reservation + Collector/Writer orchestration with synthetic role processes."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -170,15 +170,16 @@ def test_writer_stops_at_failed_transaction_and_never_writes_probe():
     verified = verify(collect(*rows).preview, *rows)
     calls = []
 
-    def write_one(item, observed):
+    def write_one(item, preview_at, observed):
+        assert preview_at == observed == NOW.isoformat()
         calls.append(item.case_key)
         return "COMMITTED" if len(calls) == 1 else "HOLD"
 
     outcomes = apply_verified(verified, mode="probe", check_current=lambda: None,
-                              write_one=write_one)
+                              write_one=write_one, clock=lambda: NOW)
     assert not calls and len(outcomes) == 3
     outcomes = apply_verified(verified, mode="supply", check_current=lambda: None,
-                              write_one=write_one)
+                              write_one=write_one, clock=lambda: NOW)
     assert [status for _, status in outcomes] == ["COMMITTED", "HOLD"]
     assert len(calls) == 2
 
@@ -189,4 +190,21 @@ def test_k2_result_cannot_write():
                       item, keyword_trial=True)
     with pytest.raises(CycleBlocked, match="TRIAL_PUBLICATION_BLOCKED"):
         apply_verified(verified, mode="supply", check_current=lambda: None,
-                       write_one=lambda *_: pytest.fail("write forbidden"))
+                       write_one=lambda *_: pytest.fail("write forbidden"),
+                       clock=lambda: NOW)
+
+
+def test_original_preview_expiry_stops_later_candidate():
+    rows = (row("가온 운동화"), row("가온 초콜릿", "food_and_drink"))
+    verified = verify(collect(*rows).preview, *rows)
+    calls = []
+    times = iter([NOW, NOW + timedelta(minutes=10, seconds=1)])
+
+    def write_one(item, preview_at, observed):
+        calls.append(item.case_key)
+        return "COMMITTED"
+
+    result = apply_verified(verified, mode="supply", check_current=lambda: None,
+                            write_one=write_one, clock=lambda: next(times))
+    assert len(calls) == 1
+    assert [status for _, status in result] == ["COMMITTED", "HOLD"]
