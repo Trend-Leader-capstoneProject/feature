@@ -1,0 +1,151 @@
+"""Reservation + Collector/Writer orchestration with synthetic role processes."""
+
+
+import pytest
+from test_interest_batch_v2 import collect, row, verify
+from test_r20_supply_budget import ANCHOR, APPROVAL, cycle
+
+from app.trend_collection.r20_supply_budget import BudgetBlocked, BudgetLedger
+from app.trend_collection.r20_supply_cycle import (
+    CycleBlocked,
+    RateHold,
+    apply_verified,
+    run_cycle,
+)
+
+
+@pytest.fixture
+def ledger(tmp_path):
+    path = tmp_path / "ledger"
+    path.mkdir(mode=0o700)
+    result = BudgetLedger(path, ANCHOR)
+    result.initialize()
+    return result
+
+
+def run(ledger, collect_role, write_role, mode="probe", check=lambda: None):
+    now = max(100, ledger.state().not_before)
+    return run_cycle(ledger, mode=mode, approval_ref=APPROVAL,
+                     clock=lambda: now, check_current=check,
+                     invoke_collect=collect_role, invoke_write=write_role)
+
+
+def test_roles_claimed_before_invocation(ledger):
+    preview = collect(row("가온 운동화")).preview
+    key = preview["candidates"][0]["case_key"]
+    calls = []
+
+    def collector(ordinal, mode, handled):
+        assert ledger.state().phase == "COLLECT"
+        assert ledger.state().reserved_requests == 2
+        assert (ordinal, mode, handled) == (1, "probe", frozenset())
+        calls.append("collect")
+        return preview
+
+    def writer(ordinal, mode, claim):
+        assert ledger.state().phase == "WRITE"
+        assert (ordinal, mode, claim) == (1, "probe", preview)
+        calls.append("write")
+        return ((key, "VERIFIED_REVIEW"),)
+
+    result = run(ledger, collector, writer)
+    assert calls == ["collect", "write"]
+    assert result.state.probe_complete
+    assert result.state.handled == ()
+
+
+def test_empty_and_rate_reserve_without_writer(ledger):
+    def forbidden(*args):
+        pytest.fail("writer must not run")
+
+    result = run(ledger, lambda *_: None, forbidden)
+    assert result.state.reserved_requests == 2 and result.state.phase == "HOLD"
+    with pytest.raises(BudgetBlocked):
+        run(ledger, forbidden, forbidden)
+
+
+def test_probe_no_confirmation_holds(ledger):
+    preview = collect(row("가온 운동화")).preview
+    key = preview["candidates"][0]["case_key"]
+    result = run(ledger, lambda *_: preview,
+                 lambda *_: ((key, "NOT_CONFIRMED"),))
+    assert result.state.phase == "HOLD"
+    assert not result.state.probe_complete
+
+
+def test_rate_limit_keeps_deadline(ledger):
+    result = run(ledger, lambda *_: RateHold(90000), lambda *_: None)
+    assert result.state.phase == "HOLD" and result.state.not_before == 90000
+
+
+def test_partial_write_stops_and_retains_handled(ledger):
+    cycle(ledger, 100, "probe")
+    rows = (row("가온 운동화"), row("가온 초콜릿", "food_and_drink"))
+    preview = collect(*rows).preview
+    keys = tuple(item["case_key"] for item in preview["candidates"])
+    result = run(ledger, lambda *_: preview,
+                 lambda *_: ((keys[0], "COMMITTED"), (keys[1], "HOLD")),
+                 "supply")
+    assert result.state.phase == "HOLD" and result.state.handled == (keys[0],)
+
+
+def test_success_keys_pass_to_next_collector(ledger):
+    cycle(ledger, 100, "probe")
+    preview = collect(row("가온 운동화")).preview
+    key = preview["candidates"][0]["case_key"]
+    run(ledger, lambda *_: preview,
+        lambda *_: ((key, "SKIP_EXISTING_RELEASE"),), "supply")
+
+    def collector(ordinal, mode, handled):
+        assert handled == frozenset({key})
+        return None
+
+    assert run(ledger, collector, lambda *_: None, "supply").state.ordinal == 3
+
+
+def test_unexpected_role_failure_leaves_pending(ledger):
+    def broken(*args):
+        raise RuntimeError("unexpected")
+
+    with pytest.raises(RuntimeError):
+        run(ledger, broken, lambda *_: None)
+    assert ledger.state().phase == "COLLECT"
+    with pytest.raises(BudgetBlocked):
+        run(ledger, broken, broken)
+
+
+@pytest.mark.parametrize("status", ["COMMITTED", "SKIP_EXISTING_RELEASE"])
+def test_probe_rejects_publication_result(ledger, status):
+    preview = collect(row("가온 운동화")).preview
+    key = preview["candidates"][0]["case_key"]
+    with pytest.raises(CycleBlocked):
+        run(ledger, lambda *_: preview, lambda *_: ((key, status),))
+    assert ledger.state().phase == "WRITE"
+
+
+def test_writer_stops_at_failed_transaction_and_never_writes_probe():
+    rows = (row("가온 운동화"), row("가온 초콜릿", "food_and_drink"),
+            row("가온 SSD", "technology"))
+    verified = verify(collect(*rows).preview, *rows)
+    calls = []
+
+    def write_one(item, observed):
+        calls.append(item.case_key)
+        return "COMMITTED" if len(calls) == 1 else "HOLD"
+
+    outcomes = apply_verified(verified, mode="probe", check_current=lambda: None,
+                              write_one=write_one)
+    assert not calls and len(outcomes) == 3
+    outcomes = apply_verified(verified, mode="supply", check_current=lambda: None,
+                              write_one=write_one)
+    assert [status for _, status in outcomes] == ["COMMITTED", "HOLD"]
+    assert len(calls) == 2
+
+
+def test_k2_result_cannot_write():
+    item = row("가온 운동화")
+    verified = verify(collect(item, keyword_trial=True).preview,
+                      item, keyword_trial=True)
+    with pytest.raises(CycleBlocked, match="TRIAL_PUBLICATION_BLOCKED"):
+        apply_verified(verified, mode="supply", check_current=lambda: None,
+                       write_one=lambda *_: pytest.fail("write forbidden"))
