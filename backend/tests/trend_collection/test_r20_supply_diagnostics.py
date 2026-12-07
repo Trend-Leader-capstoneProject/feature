@@ -197,6 +197,51 @@ def test_session_cause_requires_writer_session_failure(override):
         diag.validate_diagnostic({**raw, **override})
 
 
+@pytest.mark.parametrize("stage", ["SNAPSHOT_RECHECK", "PRECOMMIT_CHECK"])
+@pytest.mark.parametrize("cause", sorted(diag.APPROVAL_CAUSES))
+def test_approval_cause_survives_writer_ipc(stage, cause):
+    info = {}
+    base._record_writer_failure(info, stage, base.SupplyBlocked(cause), r20=True)
+    info["journal_state"] = "ROLLED_BACK"
+    failure = diag.writer_diagnostic(info)
+    outcomes, report = control._decode(0, {
+        "status": "VERIFIED", "outcomes": [["a" * 64, "HOLD"]],
+        "report": empty_report(), "failure": failure,
+    }, "write", mode="supply")
+    assert outcomes == (("a" * 64, "HOLD"),)
+    assert report["failure"] == {
+        "stage": "WRITER", "role": "write",
+        "reason": f"WRITER_{stage}_FAILED", "approval_cause": cause,
+        "journal_state": "ROLLED_BACK",
+    }
+
+
+@pytest.mark.parametrize("override", [
+    {"approval_cause": "secret"},
+    {"approval_cause": ["R20_SLOT_EXPIRED"]},
+    {"role": "collect"},
+    {"stage": "CHILD_EXECUTION"},
+    {"reason": "WRITER_COMMIT_FAILED"},
+])
+def test_approval_cause_requires_writer_recheck_failure(override):
+    raw = {"stage": "WRITER", "role": "write",
+           "reason": "WRITER_PRECOMMIT_CHECK_FAILED",
+           "approval_cause": "R20_SLOT_EXPIRED"}
+    with pytest.raises(ValueError, match="CHILD_PROTOCOL_INVALID"):
+        diag.validate_diagnostic({**raw, **override})
+
+
+@pytest.mark.parametrize("cause,stage,r20", [
+    ("R20_SLOT_EXPIRED", "PRECOMMIT_CHECK", False),
+    ("R20_SLOT_EXPIRED", "COMMIT", True),
+    ("secret credential", "PRECOMMIT_CHECK", True),
+])
+def test_approval_cause_does_not_expand_legacy_or_leak(cause, stage, r20):
+    info = {}
+    base._record_writer_failure(info, stage, base.SupplyBlocked(cause), r20=r20)
+    assert info == {"reason": f"WRITER_{stage}_FAILED"}
+
+
 def test_admin_cli_preserves_safe_preflight_reason(monkeypatch, capsys):
     root = Path(control.__file__).resolve().parent.parent
     monkeypatch.chdir(root)
