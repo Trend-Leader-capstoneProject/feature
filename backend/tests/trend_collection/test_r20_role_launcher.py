@@ -1,0 +1,182 @@
+"""R20 launcher: durable role claim and child PID binding, no live requests."""
+
+import json
+import os
+import subprocess
+from contextlib import contextmanager
+from dataclasses import asdict
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+import pytest
+
+from app.trend_collection.r20_supply_budget import BudgetAnchor, BudgetBlocked
+from app.trend_collection.r20_supply_budget import BudgetLedger
+from app.trend_collection.searchapi_interest_candidate_v2 import _digest
+from scripts import r20_supply_control as control
+from scripts import run_auto_supply as base
+from scripts import run_r20_supply as child_cli
+
+NOW = datetime(2026, 12, 7, tzinfo=timezone.utc)
+AT = int(NOW.timestamp())
+
+
+def profile():
+    return base.R20Profile(
+        sources=(), environment="lightsail", collector_uid=1001, writer_uid=1002,
+        port=3309, database="isolated", current_user="trend_auto_writer@localhost",
+        journal_id="a" * 32, journal_device=1, journal_inode=2,
+        approved_at=(NOW - timedelta(hours=1)).isoformat(),
+        valid_until=(NOW + timedelta(hours=1)).isoformat(), approved_by="test",
+        g5_ref="test", g6_ref="test", r20_budget_id="b" * 64, r20_mode="probe",
+    )
+
+
+@pytest.fixture
+def prepared(tmp_path, monkeypatch):
+    approved = profile()
+    path = tmp_path / control.LEDGER_NAME
+    path.mkdir(mode=0o700)
+    ledger = BudgetLedger(path, BudgetAnchor(
+        approved.r20_budget_id, approved.target, approved.journal_id, AT,
+    ))
+    ledger.initialize()
+    ref = _digest(asdict(approved))
+    ledger.record({"kind": "reserve", "at": AT, "ordinal": 1,
+                   "approval_ref": ref, "mode": "probe"})
+    ledger.record({"kind": "collect", "at": AT, "ordinal": 1,
+                   "approval_ref": ref})
+    launcher = control.RoleLauncher(approved, ledger, lambda p: None)
+    active = set()
+    records = []
+
+    @contextmanager
+    def lock(name):
+        assert name not in active
+        active.add(name)
+        try:
+            yield
+        finally:
+            active.remove(name)
+
+    def atomic(path, value, mode):
+        assert "control.lock" in active and mode == 0o644
+        records.append(value)
+
+    monkeypatch.setattr(control, "_require_admin", lambda: None)
+    monkeypatch.setattr(control, "_lock", lock)
+    monkeypatch.setattr(control.RoleLauncher, "_check_locked", lambda self: None)
+    monkeypatch.setattr(base, "CONTROL", tmp_path)
+    monkeypatch.setattr(base, "now_utc", lambda: NOW)
+    monkeypatch.setattr(control.legacy, "atomic_json", atomic)
+    import pwd
+
+    monkeypatch.setattr(pwd, "getpwuid", lambda uid: SimpleNamespace(
+        pw_name="trend-collector" if uid == 1001 else "trend-writer",
+        pw_gid=uid,
+    ))
+    return launcher, active, records
+
+
+def test_durable_claim_requires_live_instance_and_exact_role(prepared):
+    launcher, _, _ = prepared
+    ledger = launcher.ledger
+    ref = _digest(asdict(launcher.profile))
+    args = dict(ordinal=1, role="collect", approval_ref=ref,
+                preview_ref=None, handled=frozenset())
+    ledger.assert_role_claim(**args)
+    with pytest.raises(BudgetBlocked):
+        BudgetLedger(ledger.path, ledger.anchor).assert_role_claim(**args)
+    for override in ({"role": "write"}, {"preview_ref": "a" * 64},
+                     {"approval_ref": "c" * 64}, {"ordinal": 2}):
+        with pytest.raises(BudgetBlocked):
+            ledger.assert_role_claim(**{**args, **override})
+
+
+def test_writer_claim_binds_preview(prepared):
+    launcher, _, _ = prepared
+    ledger = launcher.ledger
+    ref = _digest(asdict(launcher.profile))
+    ledger.record({"kind": "write", "at": AT, "ordinal": 1,
+                   "approval_ref": ref, "preview_ref": "e" * 64})
+    args = dict(ordinal=1, role="write", approval_ref=ref,
+                preview_ref="e" * 64, handled=frozenset())
+    ledger.assert_role_claim(**args)
+    assert ledger.state().preview_ref == "e" * 64
+    with pytest.raises(BudgetBlocked):
+        ledger.assert_role_claim(**{**args, "preview_ref": "f" * 64})
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_issue_before_input_and_always_disable(prepared, monkeypatch, failure):
+    launcher, active, records = prepared
+    pid = os.getpid() + 1
+    invocations = []
+
+    class Process:
+        returncode = None
+
+        def __init__(self, command, **kwargs):
+            assert "control.lock" in active
+            assert launcher.ledger.state().phase == "COLLECT"
+            assert not records
+            assert command[-3:] == ["-m", "scripts.run_r20_supply", "collect"]
+            assert kwargs["user"] == 1001 and kwargs["extra_groups"] == []
+            self.pid = pid
+            invocations.append(self)
+
+        def communicate(self, input=None, timeout=None):
+            if input is not None:
+                assert not active
+                assert records[-1]["child_pid"] == pid
+                assert json.loads(input) == {"mode": "probe", "preview": None}
+                if failure:
+                    raise subprocess.TimeoutExpired("synthetic", timeout)
+                self.returncode = 0
+                return b'{"status":"COLLECTED","preview":null,"report":{}}', None
+            return b"", None
+
+        def poll(self):
+            return self.returncode
+
+        def kill(self):
+            self.returncode = -9
+
+    monkeypatch.setattr(control.subprocess, "Popen", Process)
+    if failure:
+        with pytest.raises(subprocess.TimeoutExpired):
+            launcher.invoke(1, "probe", "collect")
+        assert invocations[0].returncode == -9
+    else:
+        assert launcher.invoke(1, "probe", "collect") is None
+    assert records[-1] == control.DISABLED
+    assert launcher.ledger.state().phase == "COLLECT"
+    with pytest.raises(RuntimeError, match="R20_ROLE_LAUNCH_BLOCKED"):
+        launcher.invoke(1, "probe", "collect")
+    assert len(invocations) == 1
+
+
+@pytest.mark.parametrize("code,data,role", [
+    (2, {"status": "HOLD"}, "write"),
+    (0, {"status": "RATE_LIMITED", "retry_not_before": None}, "collect"),
+    (0, {"status": "VERIFIED", "outcomes": [], "report": {}}, "collect"),
+    (0, {"status": "COLLECTED", "preview": None, "report": {}}, "write"),
+])
+def test_unknown_child_output_holds(code, data, role):
+    with pytest.raises(RuntimeError):
+        control._decode(code, data, role)
+
+
+def test_child_mode_mismatch_before_role(monkeypatch):
+    monkeypatch.setattr(base, "_read_r20_profile", profile)
+    monkeypatch.setattr(child_cli.roles, "collect_role",
+                        lambda: pytest.fail("no role request"))
+    with pytest.raises(base.SupplyBlocked, match="R20_CHILD_MODE_MISMATCH"):
+        child_cli.dispatch("collect", {"mode": "supply", "preview": None})
+
+
+def test_child_rejects_malformed_input_before_approval(monkeypatch):
+    monkeypatch.setattr(base, "_read_r20_profile",
+                        lambda: pytest.fail("no approval read"))
+    with pytest.raises(base.SupplyBlocked):
+        child_cli.dispatch("collect", {"preview": None})
