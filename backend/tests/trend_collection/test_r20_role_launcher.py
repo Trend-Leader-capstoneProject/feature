@@ -64,7 +64,10 @@ def prepared(tmp_path, monkeypatch):
                    "approval_ref": ref, "mode": "probe"})
     ledger.record({"kind": "collect", "at": AT, "ordinal": 1,
                    "approval_ref": ref})
-    launcher = control.RoleLauncher(approved, ledger, ({}, 1, 0))
+    auth = {"action": "run", "ordinal": 1, "mode": "probe",
+            "approval_ref": ref, "reviewed_at": NOW.isoformat(),
+            "valid_until": (NOW + timedelta(minutes=5)).isoformat()}
+    launcher = control.RoleLauncher(approved, ledger, (auth, 1, 0))
     active = set()
     records = []
 
@@ -94,6 +97,29 @@ def prepared(tmp_path, monkeypatch):
         pw_gid=uid,
     ))
     return launcher, active, records
+
+
+def test_slot_binds_operation_and_caps_expiry(prepared):
+    launcher, _, _ = prepared
+    approved = launcher.profile
+    auth = launcher.authorization[0]
+    pid = os.getpid() + 1
+    slot = control._slot(approved, 1, "collect", pid, NOW, None, (),
+                         authorization=auth)
+    assert slot["operation_ref"] == _digest(auth)
+    assert slot["expires_at"] == auth["valid_until"]
+    control.roles.validate_operation_binding(auth, approved, slot, NOW)
+    with pytest.raises(base.SupplyBlocked, match="APPROVAL_CHANGED"):
+        control.roles.validate_operation_binding(
+            {**auth, "dashboard_ref": "changed"}, approved, slot, NOW,
+        )
+    with pytest.raises(base.SupplyBlocked, match="OUTSIDE_VALIDITY"):
+        control.roles.validate_operation_binding(
+            auth, approved, slot, NOW + timedelta(minutes=5),
+        )
+    with pytest.raises(RuntimeError, match="OPERATION_APPROVAL_TOO_SHORT"):
+        control._slot(approved, 1, "collect", pid, NOW + timedelta(minutes=4),
+                      None, (), authorization=auth)
 
 
 def test_durable_claim_requires_live_instance_and_exact_role(prepared):
