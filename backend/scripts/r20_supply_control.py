@@ -20,6 +20,7 @@ from app.trend_collection.supply_adapter import utc
 from scripts import (
     auto_supply_control as legacy,
     r20_supply_roles as roles,
+    r20_supply_transition as transition,
     run_auto_supply as base,
 )
 
@@ -96,10 +97,9 @@ def _decode(code, data, role):
 class RoleLauncher:
     """One live scheduler instance; never resume an earlier reservation."""
 
-    def __init__(self, profile, ledger, check_transition):
+    def __init__(self, profile, ledger):
         self.profile = profile
         self.ledger = ledger
-        self.check_transition = check_transition
         self._issued = set()
         self.reports = {}
 
@@ -118,8 +118,9 @@ class RoleLauncher:
                 or self.ledger.path != base.CONTROL / LEDGER_NAME):
             raise RuntimeError("R20_LEDGER_BINDING_MISMATCH")
         _assert_disabled()
-        self.check_transition(self.profile)
-        base.OperationalJournal(self.profile).check_ready()
+        retired = transition.check_transition(self.profile)
+        if anchor.not_before < retired.not_before:
+            raise RuntimeError("R20_LEDGER_COOLDOWN_MISMATCH")
 
     def invoke(self, ordinal, mode, role, *, preview=None, handled=frozenset()):
         import pwd
@@ -184,18 +185,17 @@ class RoleLauncher:
                                            DISABLED, 0o644)
 
 
-def run_reserved_cycle(ledger: BudgetLedger, *, check_transition):
-    """Protected bridge, called only by a future verified admin entrypoint.
+def run_reserved_cycle(ledger: BudgetLedger):
+    """Protected bridge; fixed predecessor gate, no automatic initialization.
 
-    check_transition is mandatory and must inspect the previous supplier states,
-    revocation, preserved budget, and operational authorization. It must raise
-    on failure. No no-op default and no automatic ledger initialization.
+    Operator CLI, separate budget issuance and actual environment verification
+    are still required. Do not call this function as a manual entrypoint.
     """
     _require_admin()
     with _lock("scheduler.lock"):
         with _lock("control.lock"):
             profile = base._read_r20_profile()
-        launcher = RoleLauncher(profile, ledger, check_transition)
+        launcher = RoleLauncher(profile, ledger)
         result = run_cycle(
             ledger, mode=profile.r20_mode, approval_ref=_digest(asdict(profile)),
             clock=lambda: int(time.time()), check_current=launcher.check_current,
