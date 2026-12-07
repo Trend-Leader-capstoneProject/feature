@@ -78,6 +78,14 @@ jobs:
             RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
             "$(command -v python)" -I -B \
             tests/trend_collection/r20_linux_ipc_smoke.py --isolated-ci
+      - name: R20 MariaDB isolated grants and session smoke
+        working-directory: backend
+        timeout-minutes: 3
+        env:
+          R20_CI_MARIADB_ID: ${{ job.services.mariadb.id }}
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          python -I -B tests/trend_collection/r20_mariadb_grants_smoke.py --isolated-ci
 
   frontend:
     name: Frontend / TypeScript + Jest
