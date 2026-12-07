@@ -14,8 +14,10 @@ from app.trend_collection.searchapi_client import SearchApiClientError
 from scripts import (
     r20_supply_admin_gate as gate,
     r20_supply_control as control,
+    run_auto_supply as base,
     run_r20_supply as child,
 )
+from scripts.ap3_writer_isolation import IsolationError
 
 
 def empty_report(*, probe=False):
@@ -150,6 +152,49 @@ def test_rate_deadline_distinct_from_cycle_cooldown():
     assert output["role"] == "collect"
     assert output["retry_not_before"] == 300 and output["not_before"] == 21700
     assert output["retry_authorized"] is False
+
+
+@pytest.mark.parametrize("stage", ["SESSION", "SESSION_RECHECK"])
+@pytest.mark.parametrize("cause", sorted(diag.SESSION_CAUSES))
+def test_session_cause_survives_writer_ipc(stage, cause):
+    info = {}
+    base._record_writer_failure(info, stage, IsolationError(cause), r20=True)
+    failure = diag.writer_diagnostic(info)
+    outcomes, report = control._decode(0, {
+        "status": "VERIFIED", "outcomes": [["a" * 64, "HOLD"]],
+        "report": empty_report(), "failure": failure,
+    }, "write", mode="supply")
+    assert outcomes == (("a" * 64, "HOLD"),)
+    assert report["failure"] == {
+        "stage": "WRITER", "role": "write",
+        "reason": f"WRITER_{stage}_FAILED", "session_cause": cause,
+    }
+
+
+@pytest.mark.parametrize("cause,stage,r20", [
+    ("GRANT_PROFILE_MISMATCH", "SESSION", False),
+    ("GRANT_PROFILE_MISMATCH", "COMMIT", True),
+    ("secret credential", "SESSION", True),
+])
+def test_session_cause_does_not_expand_legacy_or_leak(cause, stage, r20):
+    info = {}
+    base._record_writer_failure(info, stage, IsolationError(cause), r20=r20)
+    assert info == {"reason": f"WRITER_{stage}_FAILED"}
+
+
+@pytest.mark.parametrize("override", [
+    {"session_cause": "secret"},
+    {"session_cause": ["GRANT_PROFILE_MISMATCH"]},
+    {"role": "collect"},
+    {"stage": "CHILD_EXECUTION"},
+    {"reason": "WRITER_COMMIT_FAILED"},
+])
+def test_session_cause_requires_writer_session_failure(override):
+    raw = {"stage": "WRITER", "role": "write",
+           "reason": "WRITER_SESSION_FAILED",
+           "session_cause": "GRANT_PROFILE_MISMATCH"}
+    with pytest.raises(ValueError, match="CHILD_PROTOCOL_INVALID"):
+        diag.validate_diagnostic({**raw, **override})
 
 
 def test_admin_cli_preserves_safe_preflight_reason(monkeypatch, capsys):
