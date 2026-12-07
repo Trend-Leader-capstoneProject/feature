@@ -171,6 +171,9 @@ def smoke(container):
     from scripts import run_auto_supply as base
     from scripts.ap3_writer_isolation import IsolationError
 
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from r20_mariadb_transaction_smoke import transaction_smoke
+
     # Deliberately constructed TEST profile; production parser disallows
     # test database names and port 3307. This is never an operational approval.
     profile = base.R20Profile(
@@ -310,6 +313,7 @@ def smoke(container):
         with engine.connect() as conn:
             base._verify_session(conn, profile)
         print("R20_MARIADB_ROLE_PUBLIC_PASS: inactive role, active role, PUBLIC")
+        transaction_smoke(engine, profile)
     finally:
         if engine is not None:
             engine.dispose()
