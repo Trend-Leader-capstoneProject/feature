@@ -618,14 +618,16 @@ def _verify_session(conn: Connection, profile: ApprovedProfile, *, explore=False
     if ((database, account, role) != (profile.database, profile.current_user, None)
             or not isinstance(version, str) or "mariadb" not in version.lower()):
         raise SupplyBlocked("WRITER_SESSION_MISMATCH")
+    # MariaDB SHOW GRANTS includes PUBLIC-inherited privileges. Check
+    # PUBLIC first so its cause is not obscured by the direct-grant parser.
+    if conn.exec_driver_sql("SHOW GRANTS FOR PUBLIC").all():
+        raise SupplyBlocked("PUBLIC_GRANTS_PRESENT")
     check_table_grants(
         conn.exec_driver_sql("SHOW GRANTS").scalars().all(),
         profile.database, profile.current_user,
         related_articles=profile.related_articles_enabled,
         **({"explore": True} if explore else {}),
     )
-    if conn.exec_driver_sql("SHOW GRANTS FOR PUBLIC").all():
-        raise SupplyBlocked("PUBLIC_GRANTS_PRESENT")
     tables = ["categories", "trends", "trend_sources", "trend_category_map"]
     if profile.related_articles_enabled:
         tables.append("trend_related_articles")
