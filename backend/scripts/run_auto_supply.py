@@ -756,6 +756,11 @@ def _record_writer_failure(
             and len(exc.args) == 1 and type(exc.args[0]) is str
             and exc.args[0] in r20_diagnostics.CATEGORY_CAUSES):
         diagnostic["category_cause"] = exc.args[0]
+    if (r20 and stage in {"SNAPSHOT_RECHECK", "PRECOMMIT_CHECK"}
+            and isinstance(exc, SupplyBlocked)
+            and len(exc.args) == 1 and type(exc.args[0]) is str
+            and exc.args[0] in r20_diagnostics.APPROVAL_CAUSES):
+        diagnostic["approval_cause"] = exc.args[0]
     if isinstance(exc, DBAPIError):
         args = getattr(exc.orig, "args", ())
         if args and type(args[0]) is int and 1 <= args[0] <= 65535:
