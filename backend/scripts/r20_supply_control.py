@@ -59,20 +59,24 @@ def _require_admin():
     base._root_directory(legacy.RUNTIME / "backend")
 
 
-def _slot(profile, ordinal, role, child_pid, now, preview_ref, handled):
-    expires = min(now + timedelta(minutes=15), utc(profile.valid_until))
+def _slot(profile, ordinal, role, child_pid, now, preview_ref, handled, *,
+          authorization):
+    expires = min(now + timedelta(minutes=15), utc(profile.valid_until),
+                  utc(authorization["valid_until"]))
     if expires - now < timedelta(seconds=CHILD_TIMEOUT):
-        raise RuntimeError("R20_APPROVAL_TOO_SHORT")
+        raise RuntimeError("R20_OPERATION_APPROVAL_TOO_SHORT")
     raw = {
         "ordinal": ordinal, "role": role, "mode": profile.r20_mode,
         "budget_id": profile.r20_budget_id,
         "approval_ref": _digest(asdict(profile)), "preview_ref": preview_ref,
         "issued_at": now.isoformat(), "expires_at": expires.isoformat(),
         "launcher_pid": os.getpid(), "child_pid": child_pid,
-        "handled": sorted(handled),
+        "handled": sorted(handled), "operation_ref": _digest(authorization),
     }
-    return roles.validate_slot(raw, profile, role, now,
-                               launcher_pid=os.getpid(), child_pid=child_pid)
+    roles.validate_slot(raw, profile, role, now,
+                        launcher_pid=os.getpid(), child_pid=child_pid)
+    roles.validate_operation_binding(authorization, profile, raw, now)
+    return raw
 
 
 def _decode(code, data, role, *, mode):
@@ -215,7 +219,8 @@ class RoleLauncher:
                     stderr=subprocess.DEVNULL,
                 )
                 slot = _slot(self.profile, ordinal, role, child.pid,
-                             base.now_utc(), ref, handled)
+                             base.now_utc(), ref, handled,
+                             authorization=self.authorization[0])
                 legacy.atomic_json(base.CONTROL / roles.SLOT_NAME, slot, 0o644)
             stage = "ROLE_EXECUTION"
             output = ipc.exchange(child, data, limit=base.MAX_INPUT,
