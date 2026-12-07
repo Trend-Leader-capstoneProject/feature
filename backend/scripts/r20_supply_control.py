@@ -99,7 +99,7 @@ def _decode(code, data, role):
 class RoleLauncher:
     """One live scheduler instance; never resume an earlier reservation."""
 
-    def __init__(self, profile, ledger, authorization=None):
+    def __init__(self, profile, ledger, authorization):
         self.profile = profile
         self.ledger = ledger
         self.authorization = authorization
@@ -125,12 +125,19 @@ class RoleLauncher:
         if anchor.not_before < retired.not_before:
             raise RuntimeError("R20_LEDGER_COOLDOWN_MISMATCH")
         issuance.verify_issued(self.profile, self.ledger, retired)
-        if self.authorization is not None:
-            raw, ordinal, last_clock = self.authorization
-            gate.check_authorization(
-                self.profile, retired, action="run", ordinal=ordinal,
-                last_clock=last_clock, expected=raw, runtime=False,
-            )
+        raw, ordinal, last_clock = self.authorization
+        gate.check_authorization(
+            self.profile, retired, action="run", ordinal=ordinal,
+            last_clock=last_clock, expected=raw, runtime=False,
+        )
+
+    def record(self, event):
+        with _lock("control.lock"):
+            # Revocation can prevent new work, but cannot erase an observed
+            # outcome. Persist finish even if approval expired meanwhile.
+            if event["kind"] != "finish":
+                self._check_locked()
+            return self.ledger.record(event)
 
     def invoke(self, ordinal, mode, role, *, preview=None, handled=frozenset()):
         import pwd
@@ -276,6 +283,7 @@ def run_reserved_cycle():
             invoke_write=lambda n, m, p: launcher.invoke(
                 n, m, "write", preview=p,
             ),
+            record_event=launcher.record,
         )
         return result, launcher.reports
 
@@ -285,7 +293,10 @@ def main():
         _require_admin()
         root = legacy.RUNTIME / "backend"
         if (Path(__file__).resolve().parent.parent != root
-                or Path(sys.executable) != legacy.RUNTIME / "venv/bin/python"):
+                or Path.cwd() != root
+                or Path(sys.executable) != legacy.RUNTIME / "venv/bin/python"
+                or not (sys.flags.ignore_environment and sys.flags.no_user_site
+                        and sys.flags.dont_write_bytecode)):
             raise gate.AdminBlocked("R20_ADMIN_RUNTIME_MISMATCH")
         if sys.argv[1:] == ["check"]:
             output, code = check(), 0
