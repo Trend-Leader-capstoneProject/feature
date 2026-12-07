@@ -10,6 +10,7 @@ import sys
 from contextlib import contextmanager
 from dataclasses import asdict
 
+from app.trend_collection import r20_supply_diagnostics as diagnostics
 from app.trend_collection import searchapi_interest_batch_v2 as batch
 from app.trend_collection.godot_release_collector import RateLimited
 from app.trend_collection.r20_supply_cycle import RateHold, apply_verified
@@ -133,7 +134,7 @@ def collect_role():
         return result
 
 
-def write_role(preview):
+def write_role(preview, *, failure=None):
     with approved_role("write") as (profile, slot):
         if _digest(preview) != slot["preview_ref"]:
             raise SupplyBlocked("R20_PREVIEW_BINDING_MISMATCH")
@@ -158,11 +159,17 @@ def write_role(preview):
             bound = bind_snapshot(
                 snapshot, policy=base.VERSION, target=profile.target,
             )
-            return base._write(profile, bound, base.OperationalJournal(profile))
+            info = {}
+            result = base._write(
+                profile, bound, base.OperationalJournal(profile), diagnostic=info,
+            )
+            if result == "HOLD" and failure is not None:
+                failure.update(diagnostics.writer_diagnostic(info))
+            return result
 
         check()
         outcomes = apply_verified(
             verified, mode=profile.r20_mode, check_current=check,
-            write_one=write_one, clock=base.now_utc,
+            write_one=write_one, clock=base.now_utc, failure=failure,
         )
         return verified, outcomes
