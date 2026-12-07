@@ -217,6 +217,11 @@ STAGES = frozenset({
     "ROLE_EXECUTION", "ROLE_PROTOCOL", "ROLE_CLEANUP",
     "CHILD_INPUT", "CHILD_EXECUTION", "CHILD_OUTPUT", "WRITER",
 })
+SESSION_CAUSES = frozenset({
+    "GRANT_PROFILE_MISMATCH", "GRANT_FORMAT_UNRECOGNIZED", "GRANT_DUPLICATE",
+    "GRANT_SCOPE_OR_FORMAT_UNRECOGNIZED", "WRITER_SESSION_MISMATCH",
+    "PUBLIC_GRANTS_PRESENT", "WRITER_STORAGE_MISMATCH",
+})
 JOURNAL_STATES = frozenset({
     "NOT_CLAIMED", "ROLLED_BACK", "COMMITTED", "COMMIT_UNKNOWN",
 })
@@ -262,6 +267,7 @@ def validate_diagnostic(raw):
     if (type(raw) is not dict or not {"stage", "reason"} <= raw.keys()
             or not raw.keys() <= {
                 "stage", "reason", "role", "db_error_code", "journal_state",
+                "session_cause",
             }
             or type(raw["stage"]) is not str or raw["stage"] not in STAGES
             or not valid_reason(raw["reason"])):
@@ -272,6 +278,14 @@ def validate_diagnostic(raw):
         type(raw["db_error_code"]) is not int
         or not 1 <= raw["db_error_code"] <= 65535
         or raw["stage"] != "WRITER" or raw.get("role") != "write"
+    ):
+        raise ValueError("CHILD_PROTOCOL_INVALID")
+    if "session_cause" in raw and (
+        type(raw["session_cause"]) is not str
+        or raw["session_cause"] not in SESSION_CAUSES
+        or raw["stage"] != "WRITER" or raw.get("role") != "write"
+        or raw["reason"] not in {"WRITER_SESSION_FAILED",
+                                 "WRITER_SESSION_RECHECK_FAILED"}
     ):
         raise ValueError("CHILD_PROTOCOL_INVALID")
     if "journal_state" in raw and (
@@ -293,7 +307,7 @@ def diagnostic(exc, stage, role=None):
 def writer_diagnostic(raw):
     result = {"stage": "WRITER", "role": "write",
               "reason": raw.get("reason", "WRITER_RESULT_UNKNOWN")}
-    for key in ("db_error_code", "journal_state"):
+    for key in ("db_error_code", "journal_state", "session_cause"):
         if key in raw:
             result[key] = raw[key]
     return validate_diagnostic(result)
