@@ -8,8 +8,8 @@ import os
 import sqlite3
 import tempfile
 from contextlib import closing, contextmanager
-from dataclasses import replace
-from datetime import datetime, timezone
+from dataclasses import asdict, replace
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
 from unittest.mock import patch
@@ -240,6 +240,50 @@ def transaction_smoke(engine, profile):
                     assert rows(engine, item) == []
                     assert attempts(path) == {batch_id(item): "ROLLED_BACK"}
                 print("R20_TX_ROLLBACK_PASS: actual FK error 1452, replay denied")
+
+                with setup("expired") as (target, path, journal, items, data):
+                    item, info = items[0], {}
+                    preview, _ = data
+                    now = NOW
+                    expiry = NOW + timedelta(seconds=1)
+                    auth = {
+                        "action": "run", "ordinal": 2, "mode": "supply",
+                        "approval_ref": _digest(asdict(target)),
+                        "reviewed_at": NOW.isoformat(),
+                        "valid_until": expiry.isoformat(),
+                    }
+                    slot = {
+                        "ordinal": 2, "approval_ref": auth["approval_ref"],
+                        "operation_ref": _digest(auth),
+                        "preview_ref": _digest(preview),
+                        "issued_at": NOW.isoformat(), "expires_at": expiry.isoformat(),
+                    }
+
+                    def current(profile, role):
+                        assert role == "write"
+                        roles.validate_operation_binding(auth, profile, slot, now)
+                        return slot
+
+                    def expire(conn, cursor, statement, params, context, many):
+                        nonlocal now
+                        if statement.startswith("INSERT INTO trend_category_map "):
+                            now = expiry
+
+                    event.listen(engine, "after_cursor_execute", expire)
+                    try:
+                        with (patch.object(roles, "_current", current),
+                              patch.object(base, "now_utc", lambda: now)):
+                            assert write(target, item, journal, info) == "HOLD"
+                    finally:
+                        event.remove(engine, "after_cursor_execute", expire)
+                    assert info == {
+                        "reason": "WRITER_PRECOMMIT_CHECK_FAILED",
+                        "approval_cause": "R20_OPERATION_APPROVAL_OUTSIDE_VALIDITY",
+                        "journal_state": "ROLLED_BACK",
+                    }
+                    assert rows(engine, item) == []
+                    assert attempts(path) == {batch_id(item): "ROLLED_BACK"}
+                print("R20_TX_EXPIRY_PASS: DML rolled back at precommit expiry")
 
                 with setup("unknown") as (target, path, journal, items, _):
                     item, info = items[0], {}
