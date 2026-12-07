@@ -22,6 +22,7 @@ class RateHold:
 @dataclass(frozen=True, slots=True)
 class CycleResult:
     state: BudgetState
+    status: str
     outcomes: tuple[tuple[str, str], ...] = ()
 
 
@@ -85,7 +86,7 @@ def run_cycle(
     def finish(status, *, deadline=None, completed=(), outcomes=()):
         state = record("finish", status=status, retry_not_before=deadline,
                        handled=list(completed))
-        return CycleResult(state, outcomes)
+        return CycleResult(state, status, outcomes)
 
     record("reserve", mode=mode)
     check_current()
