@@ -67,6 +67,7 @@ def run_cycle(
     ledger: BudgetLedger, *, mode: str, approval_ref: str,
     clock: Callable[[], int], check_current: Callable[[], None],
     invoke_collect: Callable, invoke_write: Callable,
+    record_event: Callable | None = None,
 ) -> CycleResult:
     """Reserve before either role; errors leave a pending, nonreplayable slot.
 
@@ -79,9 +80,10 @@ def run_cycle(
     handled = frozenset(previous.handled)
 
     def record(kind, **values):
-        return ledger.record({"kind": kind, "ordinal": ordinal,
-                              "at": clock(), "approval_ref": approval_ref,
-                              **values})
+        append = ledger.record if record_event is None else record_event
+        return append({"kind": kind, "ordinal": ordinal,
+                       "at": clock(), "approval_ref": approval_ref,
+                       **values})
 
     def finish(status, *, deadline=None, completed=(), outcomes=()):
         state = record("finish", status=status, retry_not_before=deadline,
