@@ -86,6 +86,85 @@ def denied(conn, sql, expected=(1044, 1142, 1143)):
         raise AssertionError("R20_CI_FORBIDDEN_SQL_ACCEPTED")
 
 
+def category_lock_smoke(engine, profile, base):
+    """Prove real parent/child share locks under the SELECT-only account."""
+    from sqlalchemy import text
+    from sqlalchemy.engine import make_url
+
+    from scripts.ap3_writer_transaction import _category_id
+
+    # Independently compare the existing CI migration account's fixed target.
+    url = make_url(os.environ["TEST_DATABASE_URL"])
+    if (url.drivername, url.host, url.port, url.database, url.username) != (
+        "mysql+pymysql", "127.0.0.1", 3307, DATABASE, "trend_ci",
+    ) or not url.password or url.query != {"charset": "utf8mb4"}:
+        raise RuntimeError("R20_CI_CATEGORY_TARGET_MISMATCH")
+    maintainer = create_engine(url, poolclass=NullPool, hide_parameters=True,
+                               connect_args={"connect_timeout": 5, "read_timeout": 5})
+    created = []
+    try:
+        # Only add missing test rows; never edit an existing master fixture.
+        with maintainer.begin() as conn:
+            assert conn.exec_driver_sql(
+                "SELECT DATABASE(), CURRENT_USER()"
+            ).one() == (DATABASE, "trend_ci@%")
+            parent = conn.exec_driver_sql(
+                "SELECT category_id FROM categories WHERE category_code='IT_DIGITAL'"
+            ).scalar_one_or_none()
+            if parent is None:
+                parent = conn.exec_driver_sql(
+                    "INSERT INTO categories "
+                    "(category_code,category_name,sort_order,is_active) "
+                    "VALUES ('IT_DIGITAL','IT/디지털',6,1)"
+                ).lastrowid
+                created.append(parent)
+            child = conn.execute(text(
+                "SELECT category_id FROM categories "
+                "WHERE parent_id=:parent AND category_name='PC·하드웨어'"
+            ), {"parent": parent}).scalar_one_or_none()
+            if child is None:
+                child = conn.execute(text(
+                    "INSERT INTO categories "
+                    "(category_name,parent_id,sort_order,is_active) "
+                    "VALUES ('PC·하드웨어',:parent,3,1)"
+                ), {"parent": parent}).lastrowid
+                created.append(child)
+        with engine.connect() as writer, maintainer.connect() as other:
+            base._verify_session(writer, profile)
+            writer.rollback()
+            writer.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            writer.exec_driver_sql("START TRANSACTION")
+            assert _category_id(writer, "IT_DIGITAL", "PC·하드웨어",
+                                lock=True, detailed=True) == child
+            assert writer.exec_driver_sql("SELECT @@in_transaction").scalar_one() == 1
+            other.exec_driver_sql("SET SESSION innodb_lock_wait_timeout=1")
+            update = text("UPDATE categories SET is_active=0 WHERE category_id=:id")
+            for category_id in (parent, child):
+                try:
+                    other.execute(update, {"id": category_id})
+                except DBAPIError as exc:
+                    assert exc.orig.args[0] == 1205
+                    other.rollback()
+                else:
+                    other.rollback()
+                    raise AssertionError("R20_CATEGORY_LOCK_NOT_HELD")
+            writer.rollback()
+            for category_id in (parent, child):
+                assert other.execute(update, {"id": category_id}).rowcount == 1
+            other.rollback()
+            assert _category_id(writer, "IT_DIGITAL", "PC·하드웨어",
+                                detailed=True) == child
+        print("R20_MARIADB_CATEGORY_LOCK_PASS: parent and child blocked until rollback")
+    finally:
+        try:
+            with maintainer.begin() as conn:
+                for category_id in reversed(created):
+                    conn.execute(text("DELETE FROM categories WHERE category_id=:id"),
+                                 {"id": category_id})
+        finally:
+            maintainer.dispose()
+
+
 def smoke(container):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     from app.trend_collection import r20_supply_diagnostics as diag
@@ -170,6 +249,7 @@ def smoke(container):
             base._verify_session(conn, profile)
         print("R20_MARIADB_MINIMAL_GRANTS_PASS: 4 SELECT, 3 INSERT probes, denial")
         print("R20_MARIADB_SESSION_PASS: identity, engine and integrity checks")
+        category_lock_smoke(engine, profile, base)
 
         # Use fresh sessions after every privilege change. No production
         # account exists on this service, and the test account is disposable.
