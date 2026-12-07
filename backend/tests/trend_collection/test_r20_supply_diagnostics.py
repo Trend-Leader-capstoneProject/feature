@@ -242,6 +242,20 @@ def test_approval_cause_does_not_expand_legacy_or_leak(cause, stage, r20):
     assert info == {"reason": f"WRITER_{stage}_FAILED"}
 
 
+@pytest.mark.parametrize("override", [
+    {"prior_reason": "secret"},
+    {"prior_reason": ["CHILD_TIMEOUT"]},
+    {"stage": "ROLE_EXECUTION"},
+    {"reason": "UNKNOWN_FAILURE"},
+    {"role": "admin"},
+])
+def test_prior_reason_only_allowed_for_cleanup(override):
+    raw = {"stage": "ROLE_CLEANUP", "role": "collect",
+           "reason": "CHILD_CLEANUP_FAILED", "prior_reason": "CHILD_TIMEOUT"}
+    with pytest.raises(ValueError, match="CHILD_PROTOCOL_INVALID"):
+        diag.validate_diagnostic({**raw, **override})
+
+
 def test_admin_cli_preserves_safe_preflight_reason(monkeypatch, capsys):
     root = Path(control.__file__).resolve().parent.parent
     monkeypatch.chdir(root)
