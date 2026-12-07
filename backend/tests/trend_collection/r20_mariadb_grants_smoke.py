@@ -111,7 +111,12 @@ def smoke(container):
             base._verify_session(conn, target)
         except (base.SupplyBlocked, IsolationError) as exc:
             if exc.args != (expected,):
-                raise AssertionError("R20_CI_WRONG_SESSION_CAUSE") from None
+                observed = (exc.args[0] if len(exc.args) == 1
+                            and type(exc.args[0]) is str
+                            and exc.args[0] in diag.SESSION_CAUSES else "UNKNOWN")
+                raise AssertionError(
+                    f"R20_CI_WRONG_SESSION_CAUSE: {expected} != {observed}",
+                ) from None
             info = {}
             base._record_writer_failure(info, stage, exc, r20=True)
             assert diag.writer_diagnostic(info) == {
@@ -206,7 +211,20 @@ def smoke(container):
         admin(container, f"GRANT SELECT ON {DATABASE}.users TO PUBLIC")
         public_granted = True
         with engine.connect() as conn:
+            # Reproduce why the previous order reported a generic GRANT
+            # mismatch. Never print SHOW GRANTS authentication material.
+            try:
+                base.check_table_grants(
+                    conn.exec_driver_sql("SHOW GRANTS").scalars().all(),
+                    profile.database, profile.current_user,
+                )
+            except IsolationError as exc:
+                assert exc.args[0] in diag.SESSION_CAUSES
+            else:
+                raise AssertionError("R20_CI_PUBLIC_INHERITANCE_NOT_OBSERVED")
+            assert conn.exec_driver_sql("SHOW GRANTS FOR PUBLIC").all()
             reject(conn, "PUBLIC_GRANTS_PRESENT")
+        print("R20_MARIADB_PUBLIC_INHERITANCE_PASS: cause identified before parser")
         admin(container, f"REVOKE SELECT ON {DATABASE}.users FROM PUBLIC")
         public_granted = False
         with engine.connect() as conn:
