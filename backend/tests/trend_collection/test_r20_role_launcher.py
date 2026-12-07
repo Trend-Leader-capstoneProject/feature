@@ -26,6 +26,19 @@ NOW = datetime(2026, 12, 7, tzinfo=timezone.utc)
 AT = int(NOW.timestamp())
 
 
+def empty_report(*, probe=False):
+    summary = {
+        "raw_total": 0, "duplicate_groups": 0, "selected_count": 0,
+        "pending_evidence_total": 0, "pending_proposed_total": 0,
+        "outcomes": {}, "keyword_statuses": {},
+        "eligible_by_root": dict.fromkeys(control.ipc.ROOT_ORDER, 0),
+    }
+    report = {"k1": summary, "k2": summary}
+    if probe:
+        report["pending_evidence"] = []
+    return report
+
+
 def profile():
     return base.R20Profile(
         sources=(), environment="lightsail", collector_uid=1001, writer_uid=1002,
@@ -133,23 +146,22 @@ def test_issue_before_input_and_always_disable(prepared, monkeypatch, failure):
             self.pid = pid
             invocations.append(self)
 
-        def communicate(self, input=None, timeout=None):
-            if input is not None:
-                assert not active
-                assert records[-1]["child_pid"] == pid
-                assert json.loads(input) == {"mode": "probe", "preview": None}
-                if failure:
-                    raise subprocess.TimeoutExpired("synthetic", timeout)
-                self.returncode = 0
-                return b'{"status":"COLLECTED","preview":null,"report":{}}', None
-            return b"", None
+    def exchange(child, data, *, limit, timeout):
+        assert not active and limit == base.MAX_INPUT
+        assert records[-1]["child_pid"] == pid
+        assert json.loads(data) == {"mode": "probe", "preview": None}
+        if failure:
+            raise subprocess.TimeoutExpired("synthetic", timeout)
+        child.returncode = 0
+        return json.dumps({"status": "COLLECTED", "preview": None,
+                           "report": empty_report(probe=True)}).encode()
 
-        def poll(self):
-            return self.returncode
+    def reap(child):
+        if child.returncode is None:
+            child.returncode = -9
 
-        def kill(self):
-            self.returncode = -9
-
+    monkeypatch.setattr(control.ipc, "exchange", exchange)
+    monkeypatch.setattr(control.ipc, "reap", reap)
     monkeypatch.setattr(control.subprocess, "Popen", Process)
     if failure:
         with pytest.raises(control.diagnostics.Failure) as exc:
@@ -175,7 +187,7 @@ def test_issue_before_input_and_always_disable(prepared, monkeypatch, failure):
 ])
 def test_unknown_child_output_holds(code, data, role):
     with pytest.raises(RuntimeError):
-        control._decode(code, data, role)
+        control._decode(code, data, role, mode="probe")
 
 
 def test_child_mode_mismatch_before_role(monkeypatch):
