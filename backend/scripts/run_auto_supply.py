@@ -645,6 +645,39 @@ def _verify_session(conn: Connection, profile: ApprovedProfile, *, explore=False
         raise SupplyBlocked("WRITER_STORAGE_MISMATCH")
 
 
+def _inspect_explore_game(conn, snapshot, legacy_rows):
+    """Reverse IGDB identity check. Never refresh or merge Explore data."""
+    from app.trend_collection.searchapi_explore_snapshot import PREFIX, source_url
+
+    match = re.fullmatch(r"igdb-game:([1-9][0-9]{0,19})", snapshot.external_id)
+    if match is None or snapshot.platform != "ETC":
+        raise SupplyBlocked("IGDB_IDENTITY_INVALID")
+    game = match[1]
+    rows = conn.execute(text(
+        "SELECT trend_id, external_id, source_key, source_url, source_title, "
+        "platform FROM trend_sources WHERE external_id LIKE :pattern LIMIT 2"
+    ), {"pattern": f"{PREFIX}%:igdb:{game}"}).all()
+    if not rows:
+        return False
+    if len(rows) != 1 or legacy_rows:
+        raise SupplyBlocked("CROSS_SUPPLIER_GAME_COLLISION")
+    trend_id, identity, key, url, title, platform = rows[0]
+    if (not isinstance(identity, str)
+            or re.fullmatch(
+                re.escape(PREFIX) + r"[a-f0-9]{64}:igdb:" + game, identity,
+            ) is None
+            or key != sha256(f"ETC:{identity}".encode()).hexdigest()
+            or url != source_url("GAME") or title is not None or platform != "ETC"):
+        raise SupplyBlocked("CROSS_SUPPLIER_GAME_COLLISION")
+    # Do not skip a separate title collision that points to a different row.
+    if conn.execute(text(
+        "SELECT trend_id FROM trends WHERE normalized_title = :title "
+        "AND trend_id <> :matched LIMIT 1"
+    ), {"title": snapshot.normalized_title, "matched": trend_id}).first():
+        raise SupplyBlocked("TITLE_COLLISION")
+    return True
+
+
 def inspect_snapshot(conn: Connection, snapshot: PersistableSnapshot) -> str:
     """Source-independent identity and key collision handling, including HIDDEN."""
     rows = conn.execute(text(
@@ -652,6 +685,10 @@ def inspect_snapshot(conn: Connection, snapshot: PersistableSnapshot) -> str:
         "AND (external_id = :external_id OR source_key = :source_key) LIMIT 2"
     ), {"platform": snapshot.platform, "external_id": snapshot.external_id,
         "source_key": snapshot.source_key}).all()
+    if type(snapshot) is PopularitySnapshot and _inspect_explore_game(
+        conn, snapshot, rows,
+    ):
+        return "SKIP_EXISTING_RELEASE"
     if rows:
         expected = [(snapshot.external_id, snapshot.source_key)]
         if [tuple(row) for row in rows] == expected:
