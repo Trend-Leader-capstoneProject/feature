@@ -226,6 +226,15 @@ CATEGORY_CAUSES = frozenset({
     "CATEGORY_MISSING", "CATEGORY_AMBIGUOUS", "CATEGORY_INACTIVE",
     "CATEGORY_STRUCTURE_MISMATCH",
 })
+APPROVAL_CAUSES = frozenset({
+    "APPROVAL_CHANGED", "APPROVAL_OUTSIDE_VALIDITY", "OPERATION_DISABLED",
+    "R20_OPERATION_APPROVAL_CHANGED", "R20_OPERATION_BINDING_MISMATCH",
+    "R20_OPERATION_APPROVAL_OUTSIDE_VALIDITY", "R20_SLOT_EXPIRED",
+    "R20_SLOT_INVALID", "R20_SLOT_BINDING_MISMATCH", "R20_SLOT_PAYLOAD_INVALID",
+    "R20_WRITE_NOT_APPROVED", "R20_SCOPE_NOT_APPROVED", "R20_SNAPSHOT_INVALID",
+    "R20_SNAPSHOT_EXPIRED", "R20_ROLE_GROUP_MISMATCH", "R20_LAUNCHER_MISMATCH",
+    "EXECUTION_PRINCIPAL_MISMATCH", "PROTECTED_LINUX_PRINCIPAL_REQUIRED",
+})
 JOURNAL_STATES = frozenset({
     "NOT_CLAIMED", "ROLLED_BACK", "COMMITTED", "COMMIT_UNKNOWN",
 })
@@ -271,7 +280,7 @@ def validate_diagnostic(raw):
     if (type(raw) is not dict or not {"stage", "reason"} <= raw.keys()
             or not raw.keys() <= {
                 "stage", "reason", "role", "db_error_code", "journal_state",
-                "session_cause", "category_cause",
+                "session_cause", "category_cause", "approval_cause",
             }
             or type(raw["stage"]) is not str or raw["stage"] not in STAGES
             or not valid_reason(raw["reason"])):
@@ -300,6 +309,14 @@ def validate_diagnostic(raw):
         or "journal_state" in raw
     ):
         raise ValueError("CHILD_PROTOCOL_INVALID")
+    if "approval_cause" in raw and (
+        type(raw["approval_cause"]) is not str
+        or raw["approval_cause"] not in APPROVAL_CAUSES
+        or raw["stage"] != "WRITER" or raw.get("role") != "write"
+        or raw["reason"] not in {"WRITER_SNAPSHOT_RECHECK_FAILED",
+                                 "WRITER_PRECOMMIT_CHECK_FAILED"}
+    ):
+        raise ValueError("CHILD_PROTOCOL_INVALID")
     if "journal_state" in raw and (
         type(raw["journal_state"]) is not str
         or raw["journal_state"] not in JOURNAL_STATES
@@ -319,7 +336,8 @@ def diagnostic(exc, stage, role=None):
 def writer_diagnostic(raw):
     result = {"stage": "WRITER", "role": "write",
               "reason": raw.get("reason", "WRITER_RESULT_UNKNOWN")}
-    for key in ("db_error_code", "journal_state", "session_cause", "category_cause"):
+    for key in ("db_error_code", "journal_state", "session_cause", "category_cause",
+                "approval_cause"):
         if key in raw:
             result[key] = raw[key]
     return validate_diagnostic(result)
