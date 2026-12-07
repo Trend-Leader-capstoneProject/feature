@@ -132,7 +132,8 @@ def transaction_smoke(engine, profile):
                 folder = root / label
                 folder.mkdir(mode=0o700)
                 path = folder / "journal.sqlite3"
-                SyntheticJournal(path, profile.journal_id).initialize_for_synthetic_test()
+                seed = SyntheticJournal(path, profile.journal_id)
+                seed.initialize_for_synthetic_test()
                 info = path.stat()
                 target = replace(profile, writer_uid=os.geteuid(),
                                  journal_device=info.st_dev, journal_inode=info.st_ino)
@@ -221,7 +222,7 @@ def transaction_smoke(engine, profile):
                     assert write(target, item, journal, {}) == "HOLD"
                     assert rows(engine, item) == changed
                     assert attempts(path) == {batch_id(item): "COMMITTED"}
-                print("R20_TX_COMMIT_DUPLICATE_PASS: insert, hidden/stale skip, conflicts")
+                print("R20_TX_COMMIT_DUPLICATE_PASS: insert, hidden/stale, conflicts")
 
                 with setup("rollback") as (target, path, journal, items, _):
                     item, info = items[0], {}
@@ -255,7 +256,7 @@ def transaction_smoke(engine, profile):
                     assert len(rows(engine, item)) == 1
                     assert attempts(path) == {batch_id(item): "COMMIT_UNKNOWN"}
                     blocked(target, item, base.OperationalJournal(target))
-                print("R20_TX_UNKNOWN_PASS: real commit, injected reply loss, no replay")
+                print("R20_TX_UNKNOWN_PASS: real commit, reply loss, no replay")
 
                 with setup("finalization") as (target, path, journal, items, _):
                     item = items[0]
@@ -273,7 +274,8 @@ def transaction_smoke(engine, profile):
                     blocked(target, item, base.OperationalJournal(target))
                 print("R20_TX_FINALIZATION_PASS: real commit, STARTED blocks restart")
 
-                with setup("partial", multi=True) as (target, path, journal, items, data):
+                with setup("partial", multi=True) as fixture:
+                    target, path, journal, items, data = fixture
                     preview, verified = data
                     assert [item.parent_code for item in items] == [
                         "FOOD", "FASHION", "IT_DIGITAL",
@@ -281,7 +283,8 @@ def transaction_smoke(engine, profile):
                     folder = root / "budget"
                     folder.mkdir(mode=0o700)
                     ledger = BudgetLedger(folder, BudgetAnchor(
-                        target.r20_budget_id, target.target, target.journal_id, AT-21600,
+                        target.r20_budget_id, target.target, target.journal_id,
+                        AT - 21600,
                     ))
                     ledger.initialize()
                     # Fixture-only probe completion; actual probe verified in F-2.
@@ -325,7 +328,8 @@ def transaction_smoke(engine, profile):
                     assert result.state.handled == (verified.verified[0].case_key,)
                     assert failure["journal_state"] == "ROLLED_BACK"
                     assert attempts(path) == {
-                        batch_id(items[0]): "COMMITTED", batch_id(items[1]): "ROLLED_BACK",
+                        batch_id(items[0]): "COMMITTED",
+                        batch_id(items[1]): "ROLLED_BACK",
                     }
                     assert [len(rows(engine, item)) for item in items] == [1, 0, 0]
                     try:
@@ -339,7 +343,7 @@ def transaction_smoke(engine, profile):
                     else:
                         raise AssertionError("HOLD reservation replayed")
                     assert ledger.state() == result.state
-                print("R20_TX_PARTIAL_PASS: first commit, second rollback, third not run")
+                print("R20_TX_PARTIAL_PASS: commit, rollback, third not run")
     finally:
         try:
             with maintainer.begin() as conn:
