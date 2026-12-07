@@ -5,8 +5,10 @@ independent WSL retirement evidence. A reference records that attestation; it
 does not remotely inspect WSL. Run under scheduler.lock and control.lock.
 """
 
+import json
 import os
 import subprocess
+import sys
 from dataclasses import asdict, dataclass
 from datetime import datetime
 
@@ -27,6 +29,7 @@ from scripts import (
 )
 
 TRANSITION_NAME = "r20-transition.json"
+NEXT_APPROVAL_NAME = "r20-next-approval.json"
 # Last user-reported R17-06 probe retry deadline. Later evidence may extend it.
 SUPPLIER_COOLDOWN_FLOOR = 1796546186
 UNIT = "trend-leader-auto-supply"
@@ -191,3 +194,53 @@ def check_transition(profile):
         ).fetchone():
             raise TransitionBlocked("R20_PREDECESSOR_JOURNAL_COLLISION")
     return retired
+
+
+def check_before_switch():
+    """Compare the actual revoked profile before any approval replacement.
+
+    The staged profile and retirement attestation are administrator-owned
+    inputs. This check does not create them or authorize the switch.
+    """
+    record = _read(base.CONTROL / TRANSITION_NAME)
+    active = _read(base.CONTROL / "approval.json")
+    if (type(active) is not dict or active.get("enabled") is not False
+            or type(record) is not dict or record.get("previous_approval") != active):
+        raise TransitionBlocked("R20_REVOKED_APPROVAL_ARCHIVE_MISMATCH")
+    staged = base.parse_profile(
+        _read(base.CONTROL / NEXT_APPROVAL_NAME), base.now_utc(), r20=True,
+    )
+    if staged.r20_mode != "probe":
+        raise TransitionBlocked("R20_INITIAL_MODE_INVALID")
+    return check_transition(staged)
+
+
+def main():
+    """Read-only transition preflight; no activation/provision/run action."""
+    try:
+        if (sys.platform != "linux" or os.getuid() != 0 or os.geteuid() != 0
+                or sys.argv[1:] != ["check"]):
+            raise TransitionBlocked("R20_ADMIN_CHECK_REQUIRED")
+        import fcntl
+
+        base._root_directory(base.CONTROL)
+        with base._root_file(base.CONTROL / "scheduler.lock") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with explore._control_lock():
+                retired = check_before_switch()
+        print(json.dumps({
+            "status": "PREDECESSOR_CHECKED_NO_REQUESTS",
+            "ordinal": retired.ordinal,
+            "reserved_requests": retired.reserved_requests,
+            "unspent_requests": retired.unspent_requests,
+            "not_before": retired.not_before,
+            "activation_authorized": False,
+        }))
+        return 0
+    except Exception:
+        print('{"status":"HOLD","reason":"R20_TRANSITION_CHECK_FAILED"}')
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
