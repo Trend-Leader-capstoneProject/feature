@@ -10,12 +10,17 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.trend_collection.r20_supply_budget import BudgetAnchor, BudgetBlocked
-from app.trend_collection.r20_supply_budget import BudgetLedger
+from app.trend_collection.r20_supply_budget import (
+    BudgetAnchor,
+    BudgetBlocked,
+    BudgetLedger,
+)
 from app.trend_collection.searchapi_interest_candidate_v2 import _digest
-from scripts import r20_supply_control as control
-from scripts import run_auto_supply as base
-from scripts import run_r20_supply as child_cli
+from scripts import (
+    r20_supply_control as control,
+    run_auto_supply as base,
+    run_r20_supply as child_cli,
+)
 
 NOW = datetime(2026, 12, 7, tzinfo=timezone.utc)
 AT = int(NOW.timestamp())
@@ -85,6 +90,9 @@ def test_durable_claim_requires_live_instance_and_exact_role(prepared):
     args = dict(ordinal=1, role="collect", approval_ref=ref,
                 preview_ref=None, handled=frozenset())
     ledger.assert_role_claim(**args)
+    ledger.claim_role_launch(**args)
+    with pytest.raises(BudgetBlocked, match="R20_ROLE_LAUNCH_ALREADY_CONSUMED"):
+        ledger.claim_role_launch(**args)
     with pytest.raises(BudgetBlocked):
         BudgetLedger(ledger.path, ledger.anchor).assert_role_claim(**args)
     for override in ({"role": "write"}, {"preview_ref": "a" * 64},
