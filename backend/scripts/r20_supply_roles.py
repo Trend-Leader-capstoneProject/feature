@@ -70,6 +70,19 @@ def validate_slot(raw, profile, role, now, *, launcher_pid, child_pid):
     return raw
 
 
+def role_accounts(profile):
+    import pwd
+
+    collector = pwd.getpwuid(profile.collector_uid)
+    writer = pwd.getpwuid(profile.writer_uid)
+    if (collector.pw_name != "trend-collector"
+            or writer.pw_name != "trend-writer"
+            or collector.pw_gid <= 0 or writer.pw_gid <= 0
+            or collector.pw_gid == writer.pw_gid):
+        raise SupplyBlocked("R20_ROLE_GROUP_MISMATCH")
+    return {"collect": collector, "write": writer}
+
+
 def _current(profile, role):
     if (sys.platform != "linux" or os.geteuid() == 0
             or os.getuid() != os.geteuid()):
@@ -80,6 +93,10 @@ def _current(profile, role):
     uid = profile.collector_uid if role == "collect" else profile.writer_uid
     if os.geteuid() != uid:
         raise SupplyBlocked("EXECUTION_PRINCIPAL_MISMATCH")
+    account = role_accounts(profile)[role]
+    if (os.getgid() != account.pw_gid or os.getegid() != account.pw_gid
+            or os.getgroups()):
+        raise SupplyBlocked("R20_ROLE_GROUP_MISMATCH")
     parent = os.getppid()
     if parent <= 1 or os.stat(f"/proc/{parent}").st_uid != 0:
         raise SupplyBlocked("R20_LAUNCHER_MISMATCH")
