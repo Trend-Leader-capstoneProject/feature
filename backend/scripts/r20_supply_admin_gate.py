@@ -10,6 +10,7 @@ import os
 import re
 from dataclasses import asdict
 from hashlib import sha256
+from pathlib import Path
 
 from app.trend_collection.r20_supply_budget import (
     MAX_CYCLES,
@@ -82,8 +83,6 @@ def verify_runtime(manifest_ref):
         raise error
 
     for directory, dirs, files in os.walk(root, onerror=failed):
-        from pathlib import Path
-
         parent = Path(directory)
         base._root_directory(parent)
         for name in dirs:
