@@ -211,7 +211,9 @@ def test_admin_issue_holds_both_locks(prepared, monkeypatch):
 
     monkeypatch.setattr(control, "_require_admin", lambda: None)
     monkeypatch.setattr(control, "_lock", lock)
+    monkeypatch.setattr(control, "_prepare_initialize_locked", check)
     monkeypatch.setattr(issuance, "issue_locked", check)
+    monkeypatch.setattr(control.legacy, "atomic_json", lambda *a: None)
     assert control.initialize_budget() == "issued"
     assert not active
 
@@ -219,7 +221,8 @@ def test_admin_issue_holds_both_locks(prepared, monkeypatch):
 def test_launcher_checks_issue_before_request(prepared, monkeypatch):
     profile, retired, _ = prepared
     ledger = issuance.issue_locked()
-    launcher = control.RoleLauncher(profile, ledger)
+    launcher = control.RoleLauncher(profile, ledger, ({}, 1, 0))
+    monkeypatch.setattr(control.gate, "check_authorization", lambda *a, **k: None)
     monkeypatch.setattr(base, "_read_r20_profile", lambda: profile)
     monkeypatch.setattr(control, "_assert_disabled", lambda: None)
     monkeypatch.setattr(transition, "check_transition", lambda _: retired)
