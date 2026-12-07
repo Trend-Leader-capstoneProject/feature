@@ -225,7 +225,7 @@ def test_run_reopens_one_ledger_and_reserves_one_cycle(prepared, monkeypatch):
     assert result.status == "EMPTY" and result.state.phase == "HOLD"
     assert ledger.state().reserved_requests == 2
     assert calls == ["collect"]
-    with pytest.raises(gate.AdminBlocked, match="NOT_ELIGIBLE"):
+    with pytest.raises(control.diagnostics.Failure, match="R20_RUN_HOLD"):
         control.run_reserved_cycle()
     assert calls == ["collect"]
 
@@ -256,6 +256,26 @@ def test_expired_or_old_evidence_cannot_authorize_next_cycle(prepared):
             raw, profile, retired, action="run", ordinal=1,
             last_clock=AT + 1, now=NOW, wsl_ref="isolated WSL",
         )
+
+
+def test_run_failure_reports_observed_pending_without_retry(prepared, monkeypatch):
+    _, ledger, _ = stage_run(prepared)
+
+    def invoke(self, ordinal, mode, role, **kwargs):
+        raise control.diagnostics.Failure({
+            "stage": "ROLE_EXECUTION", "reason": "CHILD_TIMEOUT", "role": role,
+        })
+
+    monkeypatch.setattr(control.RoleLauncher, "invoke", invoke)
+    with pytest.raises(control.diagnostics.Failure) as exc:
+        control.run_reserved_cycle()
+    output = control.diagnostics.failure_output(exc.value, "ADMIN_PREFLIGHT")
+    assert output["reason"] == "CHILD_TIMEOUT"
+    assert output["role"] == "collect" and output["reservation_pending"] is True
+    assert output["reserved_requests"] == 2 and output["retry_authorized"] is False
+    assert ledger.state().phase == "COLLECT"
+    with pytest.raises(control.diagnostics.Failure, match="R20_RUN_PENDING"):
+        control.run_reserved_cycle()
 
 
 def test_known_finish_persists_after_revocation(prepared):
