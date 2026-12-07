@@ -79,12 +79,7 @@ def _seal(ledger, record):
     }
 
 
-def issue_locked():
-    """Internal admin action; caller holds both protected locks.
-
-    Existing active approval must still be the revoked predecessor. Keep
-    the staged probe approval and transition record for future validation.
-    """
+def assert_unissued():
     marker = base.CONTROL / ISSUANCE_NAME
     seal = base.CONTROL / SEAL_NAME
     path = base.CONTROL / LEDGER_NAME
@@ -93,6 +88,18 @@ def issue_locked():
             or (os.path.lexists(slot)
                 and transition._read(slot) != {"disabled": True})):
         raise IssuanceBlocked("R20_ALREADY_ISSUED_OR_ACTIVE")
+
+
+def issue_locked():
+    """Internal admin action; caller holds both protected locks.
+
+    Existing active approval must still be the revoked predecessor. Keep
+    the staged probe approval and transition record for future validation.
+    """
+    assert_unissued()
+    marker = base.CONTROL / ISSUANCE_NAME
+    seal = base.CONTROL / SEAL_NAME
+    path = base.CONTROL / LEDGER_NAME
     retired = transition.check_before_switch()
     now = base.now_utc()
     initial = _initial_profile(now)
@@ -106,6 +113,17 @@ def issue_locked():
     ledger.initialize()
     ledger.state()
     explore._write_issuance_once(seal, _seal(ledger, record))
+    return ledger
+
+
+def open_issued(profile, retired):
+    """Reopen only the sealed ledger; never create or repair it."""
+    record = transition._read(base.CONTROL / ISSUANCE_NAME)
+    if type(record) is not dict or type(record.get("anchor")) is not dict:
+        raise IssuanceBlocked("R20_ISSUANCE_INVALID")
+    ledger = BudgetLedger(base.CONTROL / LEDGER_NAME,
+                          BudgetAnchor(**record["anchor"]))
+    verify_issued(profile, ledger, retired)
     return ledger
 
 
