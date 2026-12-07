@@ -200,6 +200,8 @@ class RoleLauncher:
         try:
             with _lock("control.lock"):
                 self._check_locked()
+                # A protected deployment may have changed between roles.
+                gate.verify_runtime(self.authorization[0]["runtime_manifest_ref"])
                 self.ledger.claim_role_launch(
                     ordinal=ordinal, role=role,
                     approval_ref=_digest(asdict(self.profile)), preview_ref=ref,
@@ -238,6 +240,7 @@ class RoleLauncher:
             ) from None
         finally:
             if child is not None:
+                prior = sys.exc_info()[1]
                 try:
                     try:
                         ipc.reap(child)
@@ -246,10 +249,13 @@ class RoleLauncher:
                             legacy.atomic_json(base.CONTROL / roles.SLOT_NAME,
                                                DISABLED, 0o644)
                 except Exception:
-                    raise diagnostics.Failure({
+                    details = {
                         "stage": "ROLE_CLEANUP", "role": role,
                         "reason": "CHILD_CLEANUP_FAILED",
-                    }) from None
+                    }
+                    if isinstance(prior, diagnostics.Failure):
+                        details["prior_reason"] = prior.details["reason"]
+                    raise diagnostics.Failure(details) from None
 
 
 def _prepare_initialize_locked():
