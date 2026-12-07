@@ -19,6 +19,7 @@ from app.trend_collection.supply_adapter import SupplyBlocked, bind_snapshot, ut
 from scripts import run_auto_supply as base
 
 SLOT_NAME = "r20-role.json"
+_role_entered = False
 
 
 def _read_slot():
@@ -26,13 +27,13 @@ def _read_slot():
         return base._json(base._bounded(stream))
 
 
-def validate_slot(raw, profile, role, now, *, launcher_pid):
+def validate_slot(raw, profile, role, now, *, launcher_pid, child_pid):
     """Pure schema and binding validation; caller verifies file/principal."""
     if type(profile) is not base.R20Profile or role not in ("collect", "write"):
         raise SupplyBlocked("R20_ROLE_INVALID")
     if type(raw) is not dict or set(raw) != {
         "ordinal", "role", "mode", "budget_id", "approval_ref", "preview_ref",
-        "issued_at", "expires_at", "launcher_pid", "handled",
+        "issued_at", "expires_at", "launcher_pid", "child_pid", "handled",
     }:
         raise SupplyBlocked("R20_SLOT_INVALID")
     profile.validate_time(now)
@@ -44,6 +45,8 @@ def validate_slot(raw, profile, role, now, *, launcher_pid):
         or (raw["ordinal"] == 1) != (profile.r20_mode == "probe")
         or type(raw["launcher_pid"]) is not int
         or raw["launcher_pid"] <= 1 or raw["launcher_pid"] != launcher_pid
+        or type(raw["child_pid"]) is not int or raw["child_pid"] <= 1
+        or raw["child_pid"] != child_pid or child_pid == launcher_pid
     ):
         raise SupplyBlocked("R20_SLOT_BINDING_MISMATCH")
     issued, expires = utc(raw["issued_at"]), utc(raw["expires_at"])
@@ -78,12 +81,15 @@ def _current(profile, role):
     if parent <= 1 or os.stat(f"/proc/{parent}").st_uid != 0:
         raise SupplyBlocked("R20_LAUNCHER_MISMATCH")
     return validate_slot(_read_slot(), profile, role, base.now_utc(),
-                         launcher_pid=parent)
+                         launcher_pid=parent, child_pid=os.getpid())
 
 
 @contextmanager
 def approved_role(role):
     """The existing control lock orders role execution and admin revocation."""
+    global _role_entered
+    if _role_entered:
+        raise SupplyBlocked("R20_ROLE_ALREADY_ENTERED")
     if sys.platform != "linux":
         raise SupplyBlocked("PROTECTED_LINUX_PRINCIPAL_REQUIRED")
     import fcntl
@@ -93,6 +99,7 @@ def approved_role(role):
         fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         profile = base._read_r20_profile()
         slot = _current(profile, role)
+        _role_entered = True
         yield profile, slot
 
 
