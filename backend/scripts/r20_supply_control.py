@@ -1,7 +1,6 @@
-"""Administrator role-launch and issuance bridge; no activation CLI.
+"""Administrator check, issue or launch exactly one approved R20 cycle.
 
-The transition gate and completed issue are required before role launch.
-Neither this module nor the child grants DB permissions.
+Never switches approvals, changes grants, deploys runtime or enables timers.
 """
 
 import json
@@ -12,13 +11,15 @@ import time
 from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import timedelta
+from pathlib import Path
 
-from app.trend_collection.r20_supply_budget import BudgetLedger
+from app.trend_collection.r20_supply_budget import MAX_CYCLES
 from app.trend_collection.r20_supply_cycle import RateHold, run_cycle
 from app.trend_collection.searchapi_interest_candidate_v2 import _digest
 from app.trend_collection.supply_adapter import utc
 from scripts import (
     auto_supply_control as legacy,
+    r20_supply_admin_gate as gate,
     r20_supply_issuance as issuance,
     r20_supply_roles as roles,
     r20_supply_transition as transition,
@@ -98,9 +99,10 @@ def _decode(code, data, role):
 class RoleLauncher:
     """One live scheduler instance; never resume an earlier reservation."""
 
-    def __init__(self, profile, ledger):
+    def __init__(self, profile, ledger, authorization=None):
         self.profile = profile
         self.ledger = ledger
+        self.authorization = authorization
         self._issued = set()
         self.reports = {}
 
@@ -123,6 +125,12 @@ class RoleLauncher:
         if anchor.not_before < retired.not_before:
             raise RuntimeError("R20_LEDGER_COOLDOWN_MISMATCH")
         issuance.verify_issued(self.profile, self.ledger, retired)
+        if self.authorization is not None:
+            raw, ordinal, last_clock = self.authorization
+            gate.check_authorization(
+                self.profile, retired, action="run", ordinal=ordinal,
+                last_clock=last_clock, expected=raw, runtime=False,
+            )
 
     def invoke(self, ordinal, mode, role, *, preview=None, handled=frozenset()):
         import pwd
@@ -187,24 +195,78 @@ class RoleLauncher:
                                            DISABLED, 0o644)
 
 
+def _prepare_initialize_locked():
+    issuance.assert_unissued()
+    retired = transition.check_before_switch()
+    profile = issuance._initial_profile(base.now_utc())
+    raw, required = gate.check_authorization(
+        profile, retired, action="initialize", ordinal=0, last_clock=0,
+    )
+    return profile, raw, required
+
+
+def _prepare_run_locked():
+    profile = base._read_r20_profile()
+    retired = transition.check_transition(profile)
+    _assert_disabled()
+    ledger = issuance.open_issued(profile, retired)
+    state = ledger.state()
+    now = base.now_utc()
+    ordinal = state.ordinal + 1
+    if (state.phase != "IDLE" or ordinal > MAX_CYCLES
+            or now.timestamp() < max(state.last_clock, state.not_before)
+            or (ordinal == 1) != (profile.r20_mode == "probe")
+            or (ordinal > 1 and not state.probe_complete)):
+        raise gate.AdminBlocked("R20_NOT_ELIGIBLE")
+    if utc(profile.valid_until) - now < timedelta(seconds=2 * CHILD_TIMEOUT):
+        raise gate.AdminBlocked("R20_APPROVAL_TOO_SHORT")
+    raw, required = gate.check_authorization(
+        profile, retired, action="run", ordinal=ordinal,
+        last_clock=state.last_clock,
+    )
+    if utc(raw["valid_until"]) - now < timedelta(seconds=2 * CHILD_TIMEOUT):
+        raise gate.AdminBlocked("R20_OPERATION_APPROVAL_TOO_SHORT")
+    return profile, ledger, (raw, ordinal, state.last_clock), required
+
+
+def check():
+    """Read-only readiness for the currently staged action, never authority."""
+    _require_admin()
+    with _lock("scheduler.lock"), _lock("control.lock"):
+        raw = _read_record(base.CONTROL / gate.AUTH_NAME)
+        action = raw.get("action") if type(raw) is dict else None
+        if action == "initialize":
+            _, _, required = _prepare_initialize_locked()
+            ordinal = 0
+        elif action == "run":
+            _, _, authorization, required = _prepare_run_locked()
+            ordinal = authorization[1]
+        else:
+            raise gate.AdminBlocked("R20_OPERATION_APPROVAL_INVALID")
+    return {"status": "ELIGIBLE_NO_REQUESTS", "action": action,
+            "ordinal": ordinal, "required_credits": required,
+            "activation_authorized": False, "execution_performed": False}
+
+
 def initialize_budget():
     """Issue under both locks without activating the staged approval."""
     _require_admin()
     with _lock("scheduler.lock"), _lock("control.lock"):
-        return issuance.issue_locked()
+        _prepare_initialize_locked()
+        ledger = issuance.issue_locked()
+        slot = base.CONTROL / roles.SLOT_NAME
+        if not os.path.lexists(slot):
+            legacy.atomic_json(slot, DISABLED, 0o644)
+        return ledger
 
 
-def run_reserved_cycle(ledger: BudgetLedger):
-    """Protected bridge; completed issue required, no auto-initialization.
-
-    Operator CLI and actual environment verification are still required.
-    Do not call this function as a manual entrypoint.
-    """
+def run_reserved_cycle():
+    """Protected single-cycle bridge; never auto-initialize or activate."""
     _require_admin()
     with _lock("scheduler.lock"):
         with _lock("control.lock"):
-            profile = base._read_r20_profile()
-        launcher = RoleLauncher(profile, ledger)
+            profile, ledger, authorization, _ = _prepare_run_locked()
+        launcher = RoleLauncher(profile, ledger, authorization)
         result = run_cycle(
             ledger, mode=profile.r20_mode, approval_ref=_digest(asdict(profile)),
             clock=lambda: int(time.time()), check_current=launcher.check_current,
@@ -216,3 +278,44 @@ def run_reserved_cycle(ledger: BudgetLedger):
             ),
         )
         return result, launcher.reports
+
+
+def main():
+    try:
+        _require_admin()
+        root = legacy.RUNTIME / "backend"
+        if (Path(__file__).resolve().parent.parent != root
+                or Path(sys.executable) != legacy.RUNTIME / "venv/bin/python"):
+            raise gate.AdminBlocked("R20_ADMIN_RUNTIME_MISMATCH")
+        if sys.argv[1:] == ["check"]:
+            output, code = check(), 0
+        elif sys.argv[1:] == ["initialize"]:
+            ledger = initialize_budget()
+            output, code = {
+                "status": "ISSUED_NO_REQUESTS",
+                "reserved_requests": ledger.state().reserved_requests,
+                "activation_authorized": False, "execution_performed": False,
+            }, 0
+        elif sys.argv[1:] == ["run"]:
+            result, reports = run_reserved_cycle()
+            state = result.state
+            output = {"status": result.status, "phase": state.phase,
+                      "ordinal": state.ordinal,
+                      "reserved_requests": state.reserved_requests,
+                      "not_before": state.not_before,
+                      "outcomes": result.outcomes, "reports": reports}
+            code = 0 if state.phase == "IDLE" else 2
+            if result.status == "RATE_LIMITED":
+                code = 2
+        else:
+            raise gate.AdminBlocked("R20_ADMIN_ACTION_INVALID")
+        print(json.dumps(output, ensure_ascii=False, allow_nan=False))
+        return code
+    except Exception:
+        # No raw exception, preview, credentials or provider response.
+        print('{"status":"HOLD","reason":"R20_ADMIN_CONTROL_FAILED"}')
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
