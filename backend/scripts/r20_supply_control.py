@@ -17,9 +17,11 @@ from app.trend_collection.r20_supply_budget import BudgetLedger
 from app.trend_collection.r20_supply_cycle import RateHold, run_cycle
 from app.trend_collection.searchapi_interest_candidate_v2 import _digest
 from app.trend_collection.supply_adapter import utc
-from scripts import auto_supply_control as legacy
-from scripts import r20_supply_roles as roles
-from scripts import run_auto_supply as base
+from scripts import (
+    auto_supply_control as legacy,
+    r20_supply_roles as roles,
+    run_auto_supply as base,
+)
 
 CHILD_TIMEOUT = 120
 LEDGER_NAME = "r20-budget"
