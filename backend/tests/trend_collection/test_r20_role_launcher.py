@@ -66,7 +66,8 @@ def prepared(tmp_path, monkeypatch):
                    "approval_ref": ref})
     auth = {"action": "run", "ordinal": 1, "mode": "probe",
             "approval_ref": ref, "reviewed_at": NOW.isoformat(),
-            "valid_until": (NOW + timedelta(minutes=5)).isoformat()}
+            "valid_until": (NOW + timedelta(minutes=5)).isoformat(),
+            "runtime_manifest_ref": "c" * 64}
     launcher = control.RoleLauncher(approved, ledger, (auth, 1, 0))
     active = set()
     records = []
@@ -87,6 +88,7 @@ def prepared(tmp_path, monkeypatch):
     monkeypatch.setattr(control, "_require_admin", lambda: None)
     monkeypatch.setattr(control, "_lock", lock)
     monkeypatch.setattr(control.RoleLauncher, "_check_locked", lambda self: None)
+    monkeypatch.setattr(control.gate, "verify_runtime", lambda ref: None)
     monkeypatch.setattr(base, "CONTROL", tmp_path)
     monkeypatch.setattr(base, "now_utc", lambda: NOW)
     monkeypatch.setattr(control.legacy, "atomic_json", atomic)
@@ -120,6 +122,47 @@ def test_slot_binds_operation_and_caps_expiry(prepared):
     with pytest.raises(RuntimeError, match="OPERATION_APPROVAL_TOO_SHORT"):
         control._slot(approved, 1, "collect", pid, NOW + timedelta(minutes=4),
                       None, (), authorization=auth)
+
+
+def test_runtime_change_blocks_before_launch(prepared, monkeypatch):
+    launcher, _, records = prepared
+
+    def verify(ref):
+        assert ref == "c" * 64
+        raise control.gate.AdminBlocked("R20_RUNTIME_CONTENT_MISMATCH")
+
+    monkeypatch.setattr(control.gate, "verify_runtime", verify)
+    monkeypatch.setattr(control.subprocess, "Popen",
+                        lambda *a, **k: pytest.fail("no process"))
+    with pytest.raises(control.diagnostics.Failure, match="CONTENT_MISMATCH"):
+        launcher.invoke(1, "probe", "collect")
+    assert not records
+    assert launcher.ledger.state().phase == "COLLECT"
+    assert launcher.ledger.state().reserved_requests == 2
+
+
+def test_cleanup_failure_preserves_prior_timeout(prepared, monkeypatch):
+    launcher, _, records = prepared
+    child = SimpleNamespace(pid=os.getpid() + 1)
+    monkeypatch.setattr(control.subprocess, "Popen", lambda *a, **k: child)
+
+    def timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired("secret command", 120)
+
+    def cleanup(*args):
+        raise OSError("secret path")
+
+    monkeypatch.setattr(control.ipc, "exchange", timeout)
+    monkeypatch.setattr(control.ipc, "reap", cleanup)
+    with pytest.raises(control.diagnostics.Failure) as exc:
+        launcher.invoke(1, "probe", "collect")
+    assert exc.value.details == {
+        "stage": "ROLE_CLEANUP", "role": "collect",
+        "reason": "CHILD_CLEANUP_FAILED", "prior_reason": "CHILD_TIMEOUT",
+    }
+    assert records[-1] == control.DISABLED
+    assert launcher.ledger.state().phase == "COLLECT"
+    assert launcher.ledger.state().reserved_requests == 2
 
 
 def test_durable_claim_requires_live_instance_and_exact_role(prepared):
