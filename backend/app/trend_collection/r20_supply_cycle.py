@@ -25,6 +25,7 @@ class CycleResult:
     state: BudgetState
     status: str
     outcomes: tuple[tuple[str, str], ...] = ()
+    retry_not_before: int | None = None
 
 
 class CycleBlocked(RuntimeError):
@@ -89,7 +90,7 @@ def run_cycle(
     def finish(status, *, deadline=None, completed=(), outcomes=()):
         state = record("finish", status=status, retry_not_before=deadline,
                        handled=list(completed))
-        return CycleResult(state, status, outcomes)
+        return CycleResult(state, status, outcomes, deadline)
 
     record("reserve", mode=mode)
     check_current()
