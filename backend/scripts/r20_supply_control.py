@@ -1,7 +1,7 @@
-"""Administrator role-launch bridge; no activation or provisioning CLI.
+"""Administrator role-launch and issuance bridge; no activation CLI.
 
-The separately verified transition gate must be connected before an operator
-entrypoint is added. Neither this module nor the child grants DB permissions.
+The transition gate and completed issue are required before role launch.
+Neither this module nor the child grants DB permissions.
 """
 
 import json
@@ -19,13 +19,14 @@ from app.trend_collection.searchapi_interest_candidate_v2 import _digest
 from app.trend_collection.supply_adapter import utc
 from scripts import (
     auto_supply_control as legacy,
+    r20_supply_issuance as issuance,
     r20_supply_roles as roles,
     r20_supply_transition as transition,
     run_auto_supply as base,
 )
 
 CHILD_TIMEOUT = 120
-LEDGER_NAME = "r20-budget"
+LEDGER_NAME = issuance.LEDGER_NAME
 DISABLED = {"disabled": True}
 
 
@@ -121,6 +122,7 @@ class RoleLauncher:
         retired = transition.check_transition(self.profile)
         if anchor.not_before < retired.not_before:
             raise RuntimeError("R20_LEDGER_COOLDOWN_MISMATCH")
+        issuance.verify_issued(self.profile, self.ledger, retired)
 
     def invoke(self, ordinal, mode, role, *, preview=None, handled=frozenset()):
         import pwd
@@ -185,11 +187,18 @@ class RoleLauncher:
                                            DISABLED, 0o644)
 
 
-def run_reserved_cycle(ledger: BudgetLedger):
-    """Protected bridge; fixed predecessor gate, no automatic initialization.
+def initialize_budget():
+    """Issue under both locks without activating the staged approval."""
+    _require_admin()
+    with _lock("scheduler.lock"), _lock("control.lock"):
+        return issuance.issue_locked()
 
-    Operator CLI, separate budget issuance and actual environment verification
-    are still required. Do not call this function as a manual entrypoint.
+
+def run_reserved_cycle(ledger: BudgetLedger):
+    """Protected bridge; completed issue required, no auto-initialization.
+
+    Operator CLI and actual environment verification are still required.
+    Do not call this function as a manual entrypoint.
     """
     _require_admin()
     with _lock("scheduler.lock"):
