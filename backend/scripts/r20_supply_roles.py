@@ -37,6 +37,7 @@ def validate_slot(raw, profile, role, now, *, launcher_pid, child_pid):
     if type(raw) is not dict or set(raw) != {
         "ordinal", "role", "mode", "budget_id", "approval_ref", "preview_ref",
         "issued_at", "expires_at", "launcher_pid", "child_pid", "handled",
+        "operation_ref",
     }:
         raise SupplyBlocked("R20_SLOT_INVALID")
     profile.validate_time(now)
@@ -44,6 +45,7 @@ def validate_slot(raw, profile, role, now, *, launcher_pid, child_pid):
         raw["role"] != role or raw["mode"] != profile.r20_mode
         or raw["budget_id"] != profile.r20_budget_id
         or raw["approval_ref"] != _digest(asdict(profile))
+        or not batch._hash(raw["operation_ref"])
         or type(raw["ordinal"]) is not int or not 1 <= raw["ordinal"] <= 6
         or (raw["ordinal"] == 1) != (profile.r20_mode == "probe")
         or type(raw["launcher_pid"]) is not int
@@ -68,6 +70,24 @@ def validate_slot(raw, profile, role, now, *, launcher_pid, child_pid):
             ))):
         raise SupplyBlocked("R20_SLOT_PAYLOAD_INVALID")
     return raw
+
+
+def validate_operation_binding(raw, profile, slot, now):
+    """Recheck the exact parent-validated operation, not new authority."""
+    if type(raw) is not dict or _digest(raw) != slot["operation_ref"]:
+        raise SupplyBlocked("R20_OPERATION_APPROVAL_CHANGED")
+    if (raw.get("action") != "run"
+            or type(raw.get("ordinal")) is not int
+            or raw["ordinal"] != slot["ordinal"]
+            or raw.get("mode") != profile.r20_mode
+            or raw.get("approval_ref") != slot["approval_ref"]):
+        raise SupplyBlocked("R20_OPERATION_BINDING_MISMATCH")
+    reviewed = utc(raw["reviewed_at"])
+    expires = utc(raw["valid_until"])
+    if (not utc(profile.approved_at) <= reviewed <= utc(slot["issued_at"]) <= now
+            < expires <= utc(profile.valid_until)
+            or utc(slot["expires_at"]) > expires):
+        raise SupplyBlocked("R20_OPERATION_APPROVAL_OUTSIDE_VALIDITY")
 
 
 def role_accounts(profile):
@@ -100,8 +120,15 @@ def _current(profile, role):
     parent = os.getppid()
     if parent <= 1 or os.stat(f"/proc/{parent}").st_uid != 0:
         raise SupplyBlocked("R20_LAUNCHER_MISMATCH")
-    return validate_slot(_read_slot(), profile, role, base.now_utc(),
+    from scripts.r20_supply_admin_gate import AUTH_NAME
+
+    now = base.now_utc()
+    slot = validate_slot(_read_slot(), profile, role, now,
                          launcher_pid=parent, child_pid=os.getpid())
+    with base._root_file(base.CONTROL / AUTH_NAME) as stream:
+        operation = base._json(base._bounded(stream))
+    validate_operation_binding(operation, profile, slot, base.now_utc())
+    return slot
 
 
 @contextmanager
@@ -142,12 +169,14 @@ def assert_write_current(profile, snapshot):
 def collect_role():
     with approved_role("collect") as (profile, slot):
         topics = base._interest_topics()
+        _assert_slot(profile, "collect", slot)
         try:
             result = batch.collect_batch(
                 base._searchapi_client("collect", trending_only=True),
                 topics, clock=base.now_utc, handled=frozenset(slot["handled"]),
             )
         except RateLimited as exc:
+            _assert_slot(profile, "collect", slot)
             return RateHold(exc.retry_not_before)
         _assert_slot(profile, "collect", slot)
         return result
@@ -158,12 +187,14 @@ def write_role(preview, *, failure=None):
         if _digest(preview) != slot["preview_ref"]:
             raise SupplyBlocked("R20_PREVIEW_BINDING_MISMATCH")
         topics = base._interest_topics()
+        _assert_slot(profile, "write", slot)
         try:
             verified = batch.verify_batch(
                 base._searchapi_client("write", trending_only=True),
                 preview, topics, clock=base.now_utc,
             )
         except RateLimited as exc:
+            _assert_slot(profile, "write", slot)
             return RateHold(exc.retry_not_before)
 
         def check():
