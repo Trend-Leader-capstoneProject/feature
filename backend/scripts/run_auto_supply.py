@@ -87,7 +87,11 @@ from app.trend_collection.wikidata_client import (
 from scripts.ap3_writer_isolation import IsolationError
 from scripts.ap3_writer_journal import JournalBlocked, SyntheticJournal
 from scripts.ap3_writer_observation import check_table_grants
-from scripts.ap3_writer_transaction import _category_id, insert_trend_item
+from scripts.ap3_writer_transaction import (
+    FixtureBlocked,
+    _category_id,
+    insert_trend_item,
+)
 
 PROFILE = "AUTO-TREND-MVP"
 VERSION = "AUTO_V1"
@@ -748,6 +752,10 @@ def _record_writer_failure(
             and len(exc.args) == 1 and type(exc.args[0]) is str
             and exc.args[0] in r20_diagnostics.SESSION_CAUSES):
         diagnostic["session_cause"] = exc.args[0]
+    if (r20 and stage == "CATEGORY_LOCK" and isinstance(exc, FixtureBlocked)
+            and len(exc.args) == 1 and type(exc.args[0]) is str
+            and exc.args[0] in r20_diagnostics.CATEGORY_CAUSES):
+        diagnostic["category_cause"] = exc.args[0]
     if isinstance(exc, DBAPIError):
         args = getattr(exc.orig, "args", ())
         if args and type(args[0]) is int and 1 <= args[0] <= 65535:
@@ -784,8 +792,10 @@ def _write(
                 raise SupplyBlocked("TRANSACTION_NOT_ACTIVE")
             # Parent and child locks stay in the same transaction until commit.
             stage = "CATEGORY_LOCK"
-            category_id = _category_id(conn, snapshot.parent_code, snapshot.child_name,
-                                       lock=True)
+            category_id = _category_id(
+                conn, snapshot.parent_code, snapshot.child_name, lock=True,
+                **({"detailed": True} if type(profile) is R20Profile else {}),
+            )
             stage = "DUPLICATE_CHECK"
             if inspect_snapshot(conn, snapshot) == "SKIP_EXISTING_RELEASE":
                 stage = "DUPLICATE_ROLLBACK"
