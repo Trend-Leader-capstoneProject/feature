@@ -40,6 +40,7 @@ REQUIRED_FILES = frozenset({
     "scripts/run_auto_supply.py",
     "app/trend_collection/r20_supply_budget.py",
     "app/trend_collection/r20_supply_cycle.py",
+    "app/trend_collection/r20_supply_diagnostics.py",
 })
 
 
