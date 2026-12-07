@@ -23,6 +23,7 @@ from sqlalchemy.engine import URL, Connection
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.pool import NullPool
 
+from app.trend_collection import r20_supply_diagnostics as r20_diagnostics
 from app.trend_collection.explore_followup_budget import (
     APPROVAL_END,
     FOLLOWUP_SCOPE,
@@ -83,6 +84,7 @@ from app.trend_collection.wikidata_client import (
     WikidataClient,
     WikidataRateLimited,
 )
+from scripts.ap3_writer_isolation import IsolationError
 from scripts.ap3_writer_journal import JournalBlocked, SyntheticJournal
 from scripts.ap3_writer_observation import check_table_grants
 from scripts.ap3_writer_transaction import _category_id, insert_trend_item
@@ -731,13 +733,19 @@ def _insert_related_articles(
 
 
 def _record_writer_failure(
-    diagnostic: dict[str, str | int] | None, stage: str, exc: Exception,
+    diagnostic: dict[str, str | int] | None, stage: str, exc: Exception, *,
+    r20: bool = False,
 ) -> None:
-    """Report only a static stage and bounded driver error number."""
+    """Report static stage, bounded driver number and R20 session cause."""
     if diagnostic is None:
         return
     diagnostic.clear()
     diagnostic["reason"] = f"WRITER_{stage}_FAILED"
+    if (r20 and stage in {"SESSION", "SESSION_RECHECK"}
+            and isinstance(exc, (SupplyBlocked, IsolationError))
+            and len(exc.args) == 1 and type(exc.args[0]) is str
+            and exc.args[0] in r20_diagnostics.SESSION_CAUSES):
+        diagnostic["session_cause"] = exc.args[0]
     if isinstance(exc, DBAPIError):
         args = getattr(exc.orig, "args", ())
         if args and type(args[0]) is int and 1 <= args[0] <= 65535:
@@ -808,7 +816,8 @@ def _write(
                 stage = "PRECOMMIT_CHECK"
                 _assert_current(profile, snapshot)
             except Exception as exc:
-                _record_writer_failure(diagnostic, stage, exc)
+                _record_writer_failure(diagnostic, stage, exc,
+                                       r20=type(profile) is R20Profile)
                 stage = "ROLLBACK"
                 conn.rollback()
                 state = "ROLLED_BACK"
@@ -819,7 +828,8 @@ def _write(
             stage = "CONNECTION_CLOSE"
     except Exception as exc:
         # Any error after claiming, including lost commit response, stops replay.
-        _record_writer_failure(diagnostic, stage, exc)
+        _record_writer_failure(diagnostic, stage, exc,
+                               r20=type(profile) is R20Profile)
         state, result = "COMMIT_UNKNOWN", "HOLD"
     finally:
         engine.dispose()
