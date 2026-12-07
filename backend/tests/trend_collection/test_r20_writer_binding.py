@@ -46,7 +46,7 @@ def slot(approved, preview=None, role="write"):
         "ordinal": 1 if approved.r20_mode == "probe" else 2,
         "role": role, "mode": approved.r20_mode,
         "budget_id": approved.r20_budget_id,
-        "approval_ref": _digest(asdict(approved)),
+        "approval_ref": _digest(asdict(approved)), "operation_ref": "e" * 64,
         "preview_ref": _digest(preview) if role == "write" else None,
         "issued_at": NOW.isoformat(),
         "expires_at": (NOW + timedelta(minutes=15)).isoformat(),
@@ -126,6 +126,7 @@ def test_snapshot_tampering(change):
 @pytest.mark.parametrize("change", [
     {"ordinal": 1}, {"mode": "probe"}, {"role": "collect"},
     {"budget_id": "d" * 64}, {"approval_ref": "d" * 64},
+    {"operation_ref": "invalid"},
     {"preview_ref": "bad"}, {"launcher_pid": 456}, {"child_pid": 456},
     {"expires_at": NOW.isoformat()}, {"handled": ["d" * 64]},
 ])
