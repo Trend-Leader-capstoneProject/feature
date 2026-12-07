@@ -8,6 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 
+from app.trend_collection import r20_supply_diagnostics as diagnostics
 from app.trend_collection import searchapi_interest_batch_v2 as batch
 from app.trend_collection.r20_supply_budget import BudgetLedger, BudgetState
 from app.trend_collection.searchapi_interest_candidate_v2 import _digest
@@ -120,6 +121,7 @@ def run_cycle(
 def apply_verified(
     verified: batch.VerifiedBatch, *, mode: str, check_current: Callable[[], None],
     write_one: Callable, clock: Callable[[], datetime],
+    failure: dict | None = None,
 ) -> tuple[tuple[str, str], ...]:
     """Writer-local sequential outcomes; never write in a nonpublishing probe.
 
@@ -160,11 +162,16 @@ def apply_verified(
             )
             if result not in {"COMMITTED", "SKIP_EXISTING_RELEASE"}:
                 result = "HOLD"
-        except Exception:
+        except Exception as exc:
             # Preserve confirmed earlier commits; do not continue or retry an
             # uncertain transaction. The existing Writer owns Journal state.
+            if failure is not None:
+                failure.clear()
+                failure.update(diagnostics.diagnostic(exc, "WRITER", "write"))
             result = "HOLD"
         results.append((key, result))
         if result == "HOLD":
+            if failure is not None and not failure:
+                failure.update(diagnostics.writer_diagnostic({}))
             break
     return tuple(results)
