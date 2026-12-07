@@ -34,6 +34,7 @@ REQUIRED_FILES = frozenset({
     "scripts/r20_supply_control.py",
     "scripts/r20_supply_admin_gate.py",
     "scripts/r20_supply_issuance.py",
+    "scripts/r20_supply_ipc.py",
     "scripts/r20_supply_transition.py",
     "scripts/r20_supply_roles.py",
     "scripts/run_r20_supply.py",
