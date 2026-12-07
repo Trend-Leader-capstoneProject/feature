@@ -8,8 +8,10 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 
-from app.trend_collection import r20_supply_diagnostics as diagnostics
-from app.trend_collection import searchapi_interest_batch_v2 as batch
+from app.trend_collection import (
+    r20_supply_diagnostics as diagnostics,
+    searchapi_interest_batch_v2 as batch,
+)
 from app.trend_collection.r20_supply_budget import BudgetLedger, BudgetState
 from app.trend_collection.searchapi_interest_candidate_v2 import _digest
 from app.trend_collection.searchapi_interest_review_v2 import SCOPE
