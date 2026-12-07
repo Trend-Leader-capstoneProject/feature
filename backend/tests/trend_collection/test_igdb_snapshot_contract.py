@@ -192,11 +192,12 @@ def test_writer_duplicate_igdb_url_change_is_hold():
         Mock(all=Mock(return_value=[(
             snapshot.external_id, snapshot.source_key,
         )])),
+        Mock(all=Mock(return_value=[])),  # No cross-supplier game match.
         Mock(all=Mock(return_value=[("https://www.igdb.com/games/changed",)])),
     ]
     with pytest.raises(SupplyBlocked, match="SOURCE_URL_CHANGED"):
         supply.inspect_snapshot(conn, snapshot)
-    assert conn.execute.call_count == 2
+    assert conn.execute.call_count == 3
 
 
 def test_writer_duplicate_igdb_url_same_is_skip():
@@ -206,6 +207,7 @@ def test_writer_duplicate_igdb_url_same_is_skip():
         Mock(all=Mock(return_value=[(
             snapshot.external_id, snapshot.source_key,
         )])),
+        Mock(all=Mock(return_value=[])),  # No cross-supplier game match.
         Mock(all=Mock(return_value=[(snapshot.source_url,)])),
     ]
     assert supply.inspect_snapshot(conn, snapshot) == "SKIP_EXISTING_RELEASE"
