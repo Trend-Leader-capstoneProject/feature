@@ -110,8 +110,7 @@ def smoke(root, accounts):
     from app.trend_collection.r20_supply_budget import BudgetAnchor, BudgetLedger
     from app.trend_collection.r20_supply_cycle import run_cycle
     from app.trend_collection.searchapi_interest_candidate_v2 import _digest
-    from scripts import r20_supply_control as control
-    from scripts import run_auto_supply as base
+    from scripts import r20_supply_control as control, run_auto_supply as base
 
     control.legacy.RUNTIME = runtime
     base.CONTROL = root / "control"
