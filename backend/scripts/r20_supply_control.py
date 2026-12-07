@@ -21,6 +21,7 @@ from app.trend_collection.supply_adapter import utc
 from scripts import (
     auto_supply_control as legacy,
     r20_supply_admin_gate as gate,
+    r20_supply_ipc as ipc,
     r20_supply_issuance as issuance,
     r20_supply_roles as roles,
     r20_supply_transition as transition,
@@ -74,7 +75,7 @@ def _slot(profile, ordinal, role, child_pid, now, preview_ref, handled):
                                launcher_pid=os.getpid(), child_pid=child_pid)
 
 
-def _decode(code, data, role):
+def _decode(code, data, role, *, mode):
     if (code == 2 and type(data) is dict and set(data) == {"status", "failure"}
             and data["status"] == "HOLD"):
         failure = diagnostics.validate_diagnostic(data["failure"])
@@ -99,7 +100,7 @@ def _decode(code, data, role):
             and (data["preview"] is None or type(data["preview"]) is dict)
             and type(data["report"]) is dict
             and "failure" not in data["report"]):
-        return data["preview"], data["report"]
+        return data["preview"], ipc.validate_report(data["report"], mode)
     if (role == "write" and set(data) in (
             {"status", "outcomes", "report"},
             {"status", "outcomes", "report", "failure"},
@@ -109,7 +110,7 @@ def _decode(code, data, role):
             and type(data["report"]) is dict
             and "failure" not in data["report"]):
         outcomes = tuple(tuple(item) for item in data["outcomes"])
-        report = dict(data["report"])
+        report = dict(ipc.validate_report(data["report"], mode))
         hold = bool(outcomes and outcomes[-1][1] == "HOLD")
         if hold != ("failure" in data):
             raise RuntimeError("CHILD_PROTOCOL_INVALID")
@@ -176,8 +177,6 @@ class RoleLauncher:
             ) from None
 
     def _invoke(self, ordinal, mode, role, *, preview, handled):
-        import pwd
-
         _require_admin()
         if (mode != self.profile.r20_mode or role not in ("collect", "write")
                 or (ordinal, role) in self._issued
@@ -187,10 +186,7 @@ class RoleLauncher:
         ref = _digest(preview) if role == "write" else None
         uid = (self.profile.collector_uid if role == "collect"
                else self.profile.writer_uid)
-        account = pwd.getpwuid(uid)
-        expected = "trend-collector" if role == "collect" else "trend-writer"
-        if account.pw_name != expected:
-            raise RuntimeError("EXECUTION_PRINCIPAL_MISMATCH")
+        account = roles.role_accounts(self.profile)[role]
         data = json.dumps({"mode": mode, "preview": preview},
                           ensure_ascii=False, allow_nan=False).encode()
         if len(data) > base.MAX_INPUT:
@@ -222,11 +218,11 @@ class RoleLauncher:
                              base.now_utc(), ref, handled)
                 legacy.atomic_json(base.CONTROL / roles.SLOT_NAME, slot, 0o644)
             stage = "ROLE_EXECUTION"
-            output, _ = child.communicate(input=data, timeout=CHILD_TIMEOUT)
+            output = ipc.exchange(child, data, limit=base.MAX_INPUT,
+                                  timeout=CHILD_TIMEOUT)
             stage = "ROLE_PROTOCOL"
-            if len(output) > base.MAX_INPUT:
-                raise RuntimeError("R20_CHILD_OUTPUT_INVALID")
-            result, report = _decode(child.returncode, base._json(output), role)
+            result, report = _decode(child.returncode, base._json(output), role,
+                                     mode=mode)
             self.reports[role] = report
             return result
         except diagnostics.Failure:
@@ -239,9 +235,7 @@ class RoleLauncher:
             if child is not None:
                 try:
                     try:
-                        if child.poll() is None:
-                            child.kill()
-                        child.communicate()
+                        ipc.reap(child)
                     finally:
                         with _lock("control.lock"):
                             legacy.atomic_json(base.CONTROL / roles.SLOT_NAME,
