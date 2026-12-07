@@ -825,6 +825,8 @@ def _write(
         engine.dispose()
     if claimed:
         journal.finish(batch_id, digest, attempt, state)
+        if type(profile) is R20Profile and diagnostic is not None:
+            diagnostic["journal_state"] = state
     return result
 
 
