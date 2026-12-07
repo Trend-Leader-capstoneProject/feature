@@ -143,7 +143,7 @@ class RoleLauncher:
         try:
             with _lock("control.lock"):
                 self._check_locked()
-                self.ledger.assert_role_claim(
+                self.ledger.claim_role_launch(
                     ordinal=ordinal, role=role,
                     approval_ref=_digest(asdict(self.profile)), preview_ref=ref,
                     handled=handled,
