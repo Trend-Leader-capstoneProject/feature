@@ -4,6 +4,7 @@ import json
 import sys
 from dataclasses import asdict
 
+from app.trend_collection import r20_supply_diagnostics as diagnostics
 from app.trend_collection.r20_supply_cycle import RateHold
 from app.trend_collection.searchapi_interest_candidate_v2 import ROOT_ORDER
 from app.trend_collection.supply_adapter import SupplyBlocked
@@ -55,30 +56,39 @@ def dispatch(role, envelope):
                 "report": report(result.comparison, probe=mode == "probe")}
     if type(preview) is not dict:
         raise SupplyBlocked("R20_CHILD_INPUT_INVALID")
-    result = roles.write_role(preview)
+    failure = {}
+    result = roles.write_role(preview, failure=failure)
     if type(result) is RateHold:
         return {"status": "RATE_LIMITED",
                 "retry_not_before": result.retry_not_before}
     verified, outcomes = result
-    return {"status": "VERIFIED", "outcomes": outcomes,
-            "report": report(verified.comparison, probe=mode == "probe")}
+    output = {"status": "VERIFIED", "outcomes": outcomes,
+              "report": report(verified.comparison, probe=mode == "probe")}
+    if failure:
+        output["failure"] = diagnostics.validate_diagnostic(failure)
+    return output
 
 
 def main():
+    stage = "CHILD_INPUT"
+    role = sys.argv[1] if len(sys.argv) == 2 else None
     try:
         if len(sys.argv) != 2:
             raise SupplyBlocked("R20_CHILD_INPUT_INVALID")
         data = base._json(base._bounded(sys.stdin.buffer))
+        stage = "CHILD_EXECUTION"
         output = dispatch(sys.argv[1], data)
+        stage = "CHILD_OUTPUT"
         encoded = json.dumps(output, ensure_ascii=False, allow_nan=False).encode()
         if len(encoded) > base.MAX_INPUT:
             raise SupplyBlocked("R20_CHILD_OUTPUT_INVALID")
         sys.stdout.buffer.write(encoded)
         return 0
-    except Exception:
+    except Exception as exc:
         # Unknown result: parent leaves its reservation pending. Never emit
         # exceptions, credentials, raw provider bodies or unapproved previews.
-        print('{"status":"HOLD"}')
+        failure = diagnostics.diagnostic(exc, stage, role)
+        print(json.dumps({"status": "HOLD", "failure": failure}))
         return 2
 
 
