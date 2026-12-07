@@ -51,7 +51,7 @@ def prepared(tmp_path, monkeypatch):
                    "approval_ref": ref, "mode": "probe"})
     ledger.record({"kind": "collect", "at": AT, "ordinal": 1,
                    "approval_ref": ref})
-    launcher = control.RoleLauncher(approved, ledger, lambda p: None)
+    launcher = control.RoleLauncher(approved, ledger)
     active = set()
     records = []
 
