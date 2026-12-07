@@ -50,7 +50,7 @@ def slot(approved, preview=None, role="write"):
         "preview_ref": _digest(preview) if role == "write" else None,
         "issued_at": NOW.isoformat(),
         "expires_at": (NOW + timedelta(minutes=15)).isoformat(),
-        "launcher_pid": 123, "handled": [],
+        "launcher_pid": 123, "child_pid": 124, "handled": [],
     }
 
 
@@ -126,16 +126,17 @@ def test_snapshot_tampering(change):
 @pytest.mark.parametrize("change", [
     {"ordinal": 1}, {"mode": "probe"}, {"role": "collect"},
     {"budget_id": "d" * 64}, {"approval_ref": "d" * 64},
-    {"preview_ref": "bad"}, {"launcher_pid": 456},
+    {"preview_ref": "bad"}, {"launcher_pid": 456}, {"child_pid": 456},
     {"expires_at": NOW.isoformat()}, {"handled": ["d" * 64]},
 ])
 def test_slot_binding(change):
     approved = profile()
     raw = slot(approved, preview())
-    assert roles.validate_slot(raw, approved, "write", NOW, launcher_pid=123) == raw
+    assert roles.validate_slot(raw, approved, "write", NOW,
+                               launcher_pid=123, child_pid=124) == raw
     with pytest.raises(SupplyBlocked):
         roles.validate_slot({**raw, **change}, approved, "write", NOW,
-                            launcher_pid=123)
+                            launcher_pid=123, child_pid=124)
 
 
 @pytest.mark.parametrize("mode", ["probe", "supply"])
