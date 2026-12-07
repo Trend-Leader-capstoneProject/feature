@@ -132,3 +132,31 @@ def test_actual_unit_state_contract(monkeypatch, active):
     else:
         with pytest.raises(transition.TransitionBlocked):
             transition.check_quiescent_units()
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_before_switch_binds_actual_revoked_approval(monkeypatch, evidence, changed):
+    record = evidence["record"]
+    active = deepcopy(record["previous_approval"])
+    if changed:
+        active["enabled"] = True
+    files = {
+        transition.TRANSITION_NAME: record, "approval.json": active,
+        transition.NEXT_APPROVAL_NAME: {"staged": True},
+    }
+    monkeypatch.setattr(transition, "_read", lambda path: files[path.name])
+    monkeypatch.setattr(base, "parse_profile", lambda *a, **k: evidence["profile"])
+    calls = []
+
+    def check(profile):
+        calls.append(profile)
+        return "verified predecessor"
+
+    monkeypatch.setattr(transition, "check_transition", check)
+    if changed:
+        with pytest.raises(transition.TransitionBlocked):
+            transition.check_before_switch()
+        assert not calls
+    else:
+        assert transition.check_before_switch() == "verified predecessor"
+        assert calls == [evidence["profile"]]
