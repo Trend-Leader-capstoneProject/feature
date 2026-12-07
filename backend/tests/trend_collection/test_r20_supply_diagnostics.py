@@ -18,6 +18,19 @@ from scripts import (
 )
 
 
+def empty_report(*, probe=False):
+    summary = {
+        "raw_total": 0, "duplicate_groups": 0, "selected_count": 0,
+        "pending_evidence_total": 0, "pending_proposed_total": 0,
+        "outcomes": {}, "keyword_statuses": {},
+        "eligible_by_root": dict.fromkeys(control.ipc.ROOT_ORDER, 0),
+    }
+    report = {"k1": summary, "k2": summary}
+    if probe:
+        report["pending_evidence"] = []
+    return report
+
+
 @pytest.mark.parametrize("exc,expected", [
     (gate.AdminBlocked("R20_CREDIT_RESERVE_INSUFFICIENT"),
      "R20_CREDIT_RESERVE_INSUFFICIENT"),
@@ -73,7 +86,7 @@ def test_child_failure_survives_real_cli_serialization(monkeypatch, capsys):
     assert child.main() == 2
     data = json.loads(capsys.readouterr().out)
     with pytest.raises(diag.Failure) as exc:
-        control._decode(2, data, "collect")
+        control._decode(2, data, "collect", mode="probe")
     assert exc.value.details == {
         "stage": "CHILD_EXECUTION", "role": "collect",
         "reason": "SEARCHAPI_HTTP_401",
@@ -86,7 +99,7 @@ def test_child_role_mismatch_rejected():
         "reason": "SEARCHAPI_HTTP_403",
     }}
     with pytest.raises(RuntimeError, match="CHILD_PROTOCOL_INVALID"):
-        control._decode(2, data, "collect")
+        control._decode(2, data, "collect", mode="probe")
 
 
 def test_writer_failure_preserves_partial_result_and_confirmed_journal():
@@ -97,8 +110,8 @@ def test_writer_failure_preserves_partial_result_and_confirmed_journal():
     outcomes, report = control._decode(0, {
         "status": "VERIFIED", "outcomes": [
             [keys[0], "COMMITTED"], [keys[1], "HOLD"],
-        ], "report": {}, "failure": failure,
-    }, "write")
+        ], "report": empty_report(), "failure": failure,
+    }, "write", mode="supply")
     state = BudgetState(2, "HOLD", 100, 21700, True, handled=(keys[0],))
     result = CycleResult(state, "HOLD", outcomes)
     output = control.cycle_output(result, {"write": report})
@@ -116,18 +129,18 @@ def test_writer_failure_preserves_partial_result_and_confirmed_journal():
 ])
 def test_failure_presence_must_match_outcome(outcome, with_failure):
     data = {"status": "VERIFIED", "outcomes": [["a" * 64, outcome]],
-            "report": {}}
+            "report": empty_report()}
     if with_failure:
         data["failure"] = {"stage": "WRITER", "role": "write",
                            "reason": "WRITER_RESULT_UNKNOWN"}
     with pytest.raises(RuntimeError, match="CHILD_PROTOCOL_INVALID"):
-        control._decode(0, data, "write")
+        control._decode(0, data, "write", mode="supply")
 
 
 def test_rate_deadline_distinct_from_cycle_cooldown():
     rate, report = control._decode(0, {
         "status": "RATE_LIMITED", "retry_not_before": 300,
-    }, "collect")
+    }, "collect", mode="probe")
     state = BudgetState(1, "HOLD", 100, 21700, False)
     output = control.cycle_output(
         CycleResult(state, "RATE_LIMITED", retry_not_before=rate.retry_not_before),
