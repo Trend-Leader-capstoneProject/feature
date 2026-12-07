@@ -218,6 +218,13 @@ class BudgetLedger:
     def state(self):
         return self._load()[1]
 
+    def probe_approval_ref(self):
+        """The immutable first reservation, after full ledger validation."""
+        _, state = self._load()
+        if state.ordinal == 0:
+            return None
+        return self._read("01.json")["approval_ref"]
+
     def assert_role_claim(self, *, ordinal, role, approval_ref, preview_ref,
                           handled):
         """Only the live reserving instance can issue its recorded role."""
