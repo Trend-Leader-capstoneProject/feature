@@ -156,11 +156,13 @@ def smoke(root, accounts):
         control._assert_disabled()
 
     control.RoleLauncher._check_locked = check_locked
+    control.gate.verify_runtime = lambda ref: None
     ledger_path = base.CONTROL / control.LEDGER_NAME
     ref = _digest(asdict(approved))
     auth = {"action": "run", "ordinal": 1, "mode": "probe",
             "approval_ref": ref, "reviewed_at": NOW.isoformat(),
-            "valid_until": (NOW + timedelta(minutes=5)).isoformat()}
+            "valid_until": (NOW + timedelta(minutes=5)).isoformat(),
+            "runtime_manifest_ref": "c" * 64}
     protected_json(base.CONTROL / control.gate.AUTH_NAME, auth)
     pids = []
     atomic = control.legacy.atomic_json
