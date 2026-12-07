@@ -140,7 +140,8 @@ def test_slot_binding(change):
 
 
 @pytest.mark.parametrize("mode", ["probe", "supply"])
-def test_real_role_binding_to_existing_writer(monkeypatch, mode):
+@pytest.mark.parametrize("writer_status", ["COMMITTED", "HOLD"])
+def test_real_role_binding_to_existing_writer(monkeypatch, mode, writer_status):
     approved, data = profile(mode), preview()
     raw = slot(approved, data)
 
@@ -160,21 +161,29 @@ def test_real_role_binding_to_existing_writer(monkeypatch, mode):
         assert role == "write" and kwargs == {"trending_only": True}
         return client
 
-    def write(approved_profile, item, journal):
+    def write(approved_profile, item, journal, *, diagnostic):
         assert approved_profile == approved
         assert item.target == approved.target and item.policy_version == base.VERSION
         assert type(item) is R20InterestSnapshot
         base._assert_current(approved_profile, item)
         calls.append(item)
-        return "COMMITTED"
+        if writer_status == "HOLD":
+            diagnostic.update(reason="WRITER_DB_CONNECT_FAILED", db_error_code=2003)
+        return writer_status
 
     monkeypatch.setattr(base, "_searchapi_client", make_client)
     monkeypatch.setattr(base, "OperationalJournal", lambda p: object())
     monkeypatch.setattr(base, "_write", write)
-    verified, outcomes = roles.write_role(data)
+    failure = {}
+    verified, outcomes = roles.write_role(data, failure=failure)
     assert len(verified.verified) == 1 and client.calls == 1
     assert len(calls) == int(mode == "supply")
-    assert outcomes[0][1] == ("COMMITTED" if mode == "supply" else "VERIFIED_REVIEW")
+    assert outcomes[0][1] == (writer_status if mode == "supply" else "VERIFIED_REVIEW")
+    if mode == "supply" and writer_status == "HOLD":
+        assert failure == {"stage": "WRITER", "role": "write",
+                           "reason": "WRITER_DB_CONNECT_FAILED", "db_error_code": 2003}
+    else:
+        assert failure == {}
 
 
 def test_wrong_preview_blocked_before_client(monkeypatch):
