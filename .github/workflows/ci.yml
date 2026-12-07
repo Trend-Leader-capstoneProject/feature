@@ -69,6 +69,15 @@ jobs:
           --ignore=tests/responses_web_search
           --ignore=tests/responses_web_search_s1
           --ignore=tests/l2_lock
+      - name: R20 Linux isolated role and IPC smoke
+        working-directory: backend
+        timeout-minutes: 3
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          sudo -n env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin \
+            RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            "$(command -v python)" -I -B \
+            tests/trend_collection/r20_linux_ipc_smoke.py --isolated-ci
 
   frontend:
     name: Frontend / TypeScript + Jest
