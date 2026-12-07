@@ -152,8 +152,11 @@ def test_issue_before_input_and_always_disable(prepared, monkeypatch, failure):
 
     monkeypatch.setattr(control.subprocess, "Popen", Process)
     if failure:
-        with pytest.raises(subprocess.TimeoutExpired):
+        with pytest.raises(control.diagnostics.Failure) as exc:
             launcher.invoke(1, "probe", "collect")
+        assert exc.value.details == {
+            "stage": "ROLE_EXECUTION", "reason": "CHILD_TIMEOUT", "role": "collect",
+        }
         assert invocations[0].returncode == -9
     else:
         assert launcher.invoke(1, "probe", "collect") is None
