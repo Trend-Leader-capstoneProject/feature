@@ -5,6 +5,7 @@ independent WSL retirement evidence. A reference records that attestation; it
 does not remotely inspect WSL. Run under scheduler.lock and control.lock.
 """
 
+import os
 import subprocess
 from dataclasses import asdict, dataclass
 from datetime import datetime
@@ -16,6 +17,8 @@ from app.trend_collection.explore_followup_budget import (
     validate_reservation,
 )
 from app.trend_collection.publication_policy import _digest
+from app.trend_collection.searchapi_explore import GROUPS
+from app.trend_collection.searchapi_explore_snapshot import field_batch_id
 from app.trend_collection.supply_adapter import utc
 from scripts import (
     auto_supply_control as legacy,
@@ -153,8 +156,6 @@ def check_quiescent_units():
 
 def check_transition(profile):
     """Local live checks only; no initialization, network, DB or state edits."""
-    import os
-
     base._root_directory(base.CONTROL)
     record = _read(base.CONTROL / TRANSITION_NAME)
     previous = legacy.load_state(base.CONTROL / "scheduler-state.json", _read)
@@ -171,5 +172,22 @@ def check_transition(profile):
         reservations, now=base.now_utc(),
     )
     check_quiescent_units()
-    base.OperationalJournal(profile).check_ready()
+    # No unresolved attempt or journal activity for an unspent Explore slot.
+    # All records are read from the existing protected journal; no repair.
+    future = [
+        field_batch_id(root, number)
+        for number in range(retired.ordinal + 1, 7)
+        for group in GROUPS for root in group
+    ]
+    with base.OperationalJournal(profile)._locked() as conn:
+        if conn.execute(
+            "SELECT 1 FROM attempts WHERE state IN "
+            "('STARTED','COMMIT_UNKNOWN') LIMIT 1"
+        ).fetchone():
+            raise TransitionBlocked("R20_PREDECESSOR_JOURNAL_UNRESOLVED")
+        if future and conn.execute(
+            "SELECT 1 FROM attempts WHERE batch_id IN ("
+            + ",".join("?" for _ in future) + ") LIMIT 1", future,
+        ).fetchone():
+            raise TransitionBlocked("R20_PREDECESSOR_JOURNAL_COLLISION")
     return retired
