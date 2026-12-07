@@ -58,6 +58,7 @@ class BudgetState:
     probe_complete: bool
     approval_ref: str | None = None
     handled: tuple[str, ...] = ()
+    preview_ref: str | None = None
 
     @property
     def reserved_requests(self):
@@ -130,7 +131,8 @@ def _advance(state, event):
     else:
         raise BudgetBlocked("R20_EVENT_INVALID")
     return BudgetState(state.ordinal, phase, now, state.not_before,
-                       state.probe_complete, state.approval_ref, state.handled)
+                       state.probe_complete, state.approval_ref, state.handled,
+                       event.get("preview_ref"))
 
 
 class BudgetLedger:
@@ -214,6 +216,19 @@ class BudgetLedger:
 
     def state(self):
         return self._load()[1]
+
+    def assert_role_claim(self, *, ordinal, role, approval_ref, preview_ref,
+                          handled):
+        """Only the live reserving instance can issue its recorded role."""
+        state = self.state()
+        if (role not in ("collect", "write")
+                or state.phase != role.upper()
+                or state.ordinal != ordinal or self._active_ordinal != ordinal
+                or state.approval_ref != approval_ref
+                or state.preview_ref != preview_ref
+                or handled != (frozenset(state.handled) if role == "collect"
+                               else frozenset())):
+            raise BudgetBlocked("R20_ROLE_CLAIM_MISMATCH")
 
     def record(self, event):
         index, state = self._load()
