@@ -280,12 +280,18 @@ def validate_diagnostic(raw):
     if (type(raw) is not dict or not {"stage", "reason"} <= raw.keys()
             or not raw.keys() <= {
                 "stage", "reason", "role", "db_error_code", "journal_state",
-                "session_cause", "category_cause", "approval_cause",
+                "session_cause", "category_cause", "approval_cause", "prior_reason",
             }
             or type(raw["stage"]) is not str or raw["stage"] not in STAGES
             or not valid_reason(raw["reason"])):
         raise ValueError("CHILD_PROTOCOL_INVALID")
     if "role" in raw and raw["role"] not in ("collect", "write"):
+        raise ValueError("CHILD_PROTOCOL_INVALID")
+    if "prior_reason" in raw and (
+        raw["stage"] != "ROLE_CLEANUP" or raw["reason"] != "CHILD_CLEANUP_FAILED"
+        or raw.get("role") not in ("collect", "write")
+        or not valid_reason(raw["prior_reason"])
+    ):
         raise ValueError("CHILD_PROTOCOL_INVALID")
     if "db_error_code" in raw and (
         type(raw["db_error_code"]) is not int
