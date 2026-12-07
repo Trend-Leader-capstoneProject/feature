@@ -13,6 +13,7 @@ from dataclasses import asdict
 from datetime import timedelta
 from pathlib import Path
 
+from app.trend_collection import r20_supply_diagnostics as diagnostics
 from app.trend_collection.r20_supply_budget import MAX_CYCLES
 from app.trend_collection.r20_supply_cycle import RateHold, run_cycle
 from app.trend_collection.searchapi_interest_candidate_v2 import _digest
@@ -74,6 +75,14 @@ def _slot(profile, ordinal, role, child_pid, now, preview_ref, handled):
 
 
 def _decode(code, data, role):
+    if (code == 2 and type(data) is dict and set(data) == {"status", "failure"}
+            and data["status"] == "HOLD"):
+        failure = diagnostics.validate_diagnostic(data["failure"])
+        if (failure.get("role") != role or failure["stage"] not in {
+                "CHILD_INPUT", "CHILD_EXECUTION", "CHILD_OUTPUT",
+        } or set(failure) != {"stage", "reason", "role"}):
+            raise RuntimeError("CHILD_PROTOCOL_INVALID")
+        raise diagnostics.Failure(failure)
     if code != 0 or type(data) is not dict:
         raise RuntimeError("R20_CHILD_OUTCOME_UNKNOWN")
     if (set(data) == {"status", "retry_not_before"}
@@ -81,18 +90,35 @@ def _decode(code, data, role):
         deadline = data["retry_not_before"]
         if type(deadline) is not int or not 0 <= deadline < 10**12:
             raise RuntimeError("R20_RATE_DEADLINE_UNKNOWN")
-        return RateHold(deadline), None
+        return RateHold(deadline), {"failure": {
+            "stage": "ROLE_EXECUTION", "role": role,
+            "reason": "SEARCHAPI_RATE_LIMITED",
+        }}
     if (role == "collect" and set(data) == {"status", "preview", "report"}
             and data["status"] == "COLLECTED"
             and (data["preview"] is None or type(data["preview"]) is dict)
-            and type(data["report"]) is dict):
+            and type(data["report"]) is dict
+            and "failure" not in data["report"]):
         return data["preview"], data["report"]
-    if (role == "write" and set(data) == {"status", "outcomes", "report"}
-            and data["status"] == "VERIFIED" and type(data["outcomes"]) is list
+    if (role == "write" and set(data) in (
+            {"status", "outcomes", "report"},
+            {"status", "outcomes", "report", "failure"},
+        ) and data["status"] == "VERIFIED" and type(data["outcomes"]) is list
             and all(type(item) is list and len(item) == 2
                     for item in data["outcomes"])
-            and type(data["report"]) is dict):
-        return tuple(tuple(item) for item in data["outcomes"]), data["report"]
+            and type(data["report"]) is dict
+            and "failure" not in data["report"]):
+        outcomes = tuple(tuple(item) for item in data["outcomes"])
+        report = dict(data["report"])
+        hold = bool(outcomes and outcomes[-1][1] == "HOLD")
+        if hold != ("failure" in data):
+            raise RuntimeError("CHILD_PROTOCOL_INVALID")
+        if hold:
+            failure = diagnostics.validate_diagnostic(data["failure"])
+            if failure["stage"] != "WRITER" or failure.get("role") != role:
+                raise RuntimeError("CHILD_PROTOCOL_INVALID")
+            report["failure"] = failure
+        return outcomes, report
     raise RuntimeError("R20_CHILD_OUTCOME_UNKNOWN")
 
 
@@ -140,6 +166,16 @@ class RoleLauncher:
             return self.ledger.record(event)
 
     def invoke(self, ordinal, mode, role, *, preview=None, handled=frozenset()):
+        try:
+            return self._invoke(ordinal, mode, role, preview=preview, handled=handled)
+        except diagnostics.Failure:
+            raise
+        except Exception as exc:
+            raise diagnostics.Failure(
+                diagnostics.diagnostic(exc, "ROLE_LAUNCH", role),
+            ) from None
+
+    def _invoke(self, ordinal, mode, role, *, preview, handled):
         import pwd
 
         _require_admin()
@@ -160,6 +196,7 @@ class RoleLauncher:
         if len(data) > base.MAX_INPUT:
             raise RuntimeError("R20_CHILD_INPUT_INVALID")
         child = None
+        stage = "ROLE_LAUNCH"
         try:
             with _lock("control.lock"):
                 self._check_locked()
@@ -184,22 +221,36 @@ class RoleLauncher:
                 slot = _slot(self.profile, ordinal, role, child.pid,
                              base.now_utc(), ref, handled)
                 legacy.atomic_json(base.CONTROL / roles.SLOT_NAME, slot, 0o644)
+            stage = "ROLE_EXECUTION"
             output, _ = child.communicate(input=data, timeout=CHILD_TIMEOUT)
+            stage = "ROLE_PROTOCOL"
             if len(output) > base.MAX_INPUT:
                 raise RuntimeError("R20_CHILD_OUTPUT_INVALID")
             result, report = _decode(child.returncode, base._json(output), role)
             self.reports[role] = report
             return result
+        except diagnostics.Failure:
+            raise
+        except Exception as exc:
+            raise diagnostics.Failure(
+                diagnostics.diagnostic(exc, stage, role),
+            ) from None
         finally:
             if child is not None:
                 try:
-                    if child.poll() is None:
-                        child.kill()
-                    child.communicate()
-                finally:
-                    with _lock("control.lock"):
-                        legacy.atomic_json(base.CONTROL / roles.SLOT_NAME,
-                                           DISABLED, 0o644)
+                    try:
+                        if child.poll() is None:
+                            child.kill()
+                        child.communicate()
+                    finally:
+                        with _lock("control.lock"):
+                            legacy.atomic_json(base.CONTROL / roles.SLOT_NAME,
+                                               DISABLED, 0o644)
+                except Exception:
+                    raise diagnostics.Failure({
+                        "stage": "ROLE_CLEANUP", "role": role,
+                        "reason": "CHILD_CLEANUP_FAILED",
+                    }) from None
 
 
 def _prepare_initialize_locked():
@@ -220,11 +271,24 @@ def _prepare_run_locked():
     state = ledger.state()
     now = base.now_utc()
     ordinal = state.ordinal + 1
-    if (state.phase != "IDLE" or ordinal > MAX_CYCLES
-            or now.timestamp() < max(state.last_clock, state.not_before)
-            or (ordinal == 1) != (profile.r20_mode == "probe")
-            or (ordinal > 1 and not state.probe_complete)):
-        raise gate.AdminBlocked("R20_NOT_ELIGIBLE")
+    reason = None
+    if state.phase in {"RESERVED", "COLLECT", "WRITE"}:
+        reason = "R20_RUN_PENDING"
+    elif state.phase != "IDLE":
+        reason = "R20_RUN_HOLD"
+    elif ordinal > MAX_CYCLES:
+        reason = "R20_BUDGET_EXHAUSTED"
+    elif now.timestamp() < state.last_clock:
+        reason = "R20_CLOCK_REVERSED"
+    elif now.timestamp() < state.not_before:
+        reason = "R20_COOLDOWN_ACTIVE"
+    elif (ordinal == 1) != (profile.r20_mode == "probe"):
+        reason = "R20_RUN_MODE_MISMATCH"
+    elif ordinal > 1 and not state.probe_complete:
+        reason = "R20_PROBE_NOT_COMPLETE"
+    if reason is not None:
+        raise diagnostics.Failure({"stage": "ADMIN_PREFLIGHT", "reason": reason},
+                                  state=state)
     if utc(profile.valid_until) - now < timedelta(seconds=2 * CHILD_TIMEOUT):
         raise gate.AdminBlocked("R20_APPROVAL_TOO_SHORT")
     raw, required = gate.check_authorization(
@@ -274,21 +338,52 @@ def run_reserved_cycle():
         with _lock("control.lock"):
             profile, ledger, authorization, _ = _prepare_run_locked()
         launcher = RoleLauncher(profile, ledger, authorization)
-        result = run_cycle(
-            ledger, mode=profile.r20_mode, approval_ref=_digest(asdict(profile)),
-            clock=lambda: int(time.time()), check_current=launcher.check_current,
-            invoke_collect=lambda n, m, h: launcher.invoke(
-                n, m, "collect", handled=h,
-            ),
-            invoke_write=lambda n, m, p: launcher.invoke(
-                n, m, "write", preview=p,
-            ),
-            record_event=launcher.record,
-        )
+        try:
+            result = run_cycle(
+                ledger, mode=profile.r20_mode, approval_ref=_digest(asdict(profile)),
+                clock=lambda: int(time.time()), check_current=launcher.check_current,
+                invoke_collect=lambda n, m, h: launcher.invoke(
+                    n, m, "collect", handled=h,
+                ),
+                invoke_write=lambda n, m, p: launcher.invoke(
+                    n, m, "write", preview=p,
+                ),
+                record_event=launcher.record,
+            )
+        except Exception as exc:
+            details = (exc.details if isinstance(exc, diagnostics.Failure)
+                       else diagnostics.diagnostic(exc, "CYCLE"))
+            state = None
+            try:
+                with _lock("control.lock"):
+                    state = ledger.state()
+            except Exception:
+                pass  # Never assert a reservation state we could not read.
+            raise diagnostics.Failure(details, state=state) from None
         return result, launcher.reports
 
 
+def cycle_output(result, reports):
+    output = {"status": result.status, **diagnostics.state_fields(result.state),
+              "outcomes": result.outcomes, "reports": reports,
+              "retry_authorized": False}
+    if result.status == "RATE_LIMITED":
+        output["retry_not_before"] = result.retry_not_before
+    if result.status in {"HOLD", "RATE_LIMITED"}:
+        for role in ("write", "collect"):
+            report = reports.get(role)
+            if type(report) is dict and "failure" in report:
+                output.update(diagnostics.validate_diagnostic(report["failure"]))
+                break
+        else:
+            output.update(stage="CYCLE", reason="R20_NO_VERIFIED_CANDIDATE")
+    elif result.status == "EMPTY":
+        output.update(stage="CYCLE", reason="R20_NO_ELIGIBLE_CANDIDATE")
+    return output
+
+
 def main():
+    stage = "ADMIN_PREFLIGHT"
     try:
         _require_admin()
         root = legacy.RUNTIME / "backend"
@@ -301,6 +396,7 @@ def main():
         if sys.argv[1:] == ["check"]:
             output, code = check(), 0
         elif sys.argv[1:] == ["initialize"]:
+            stage = "ISSUANCE"
             ledger = initialize_budget()
             output, code = {
                 "status": "ISSUED_NO_REQUESTS",
@@ -310,11 +406,7 @@ def main():
         elif sys.argv[1:] == ["run"]:
             result, reports = run_reserved_cycle()
             state = result.state
-            output = {"status": result.status, "phase": state.phase,
-                      "ordinal": state.ordinal,
-                      "reserved_requests": state.reserved_requests,
-                      "not_before": state.not_before,
-                      "outcomes": result.outcomes, "reports": reports}
+            output = cycle_output(result, reports)
             code = 0 if state.phase == "IDLE" else 2
             if result.status == "RATE_LIMITED":
                 code = 2
@@ -322,9 +414,9 @@ def main():
             raise gate.AdminBlocked("R20_ADMIN_ACTION_INVALID")
         print(json.dumps(output, ensure_ascii=False, allow_nan=False))
         return code
-    except Exception:
+    except Exception as exc:
         # No raw exception, preview, credentials or provider response.
-        print('{"status":"HOLD","reason":"R20_ADMIN_CONTROL_FAILED"}')
+        print(json.dumps(diagnostics.failure_output(exc, stage)))
         return 2
 
 
