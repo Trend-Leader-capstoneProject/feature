@@ -158,6 +158,10 @@ def smoke(root, accounts):
     control.RoleLauncher._check_locked = check_locked
     ledger_path = base.CONTROL / control.LEDGER_NAME
     ref = _digest(asdict(approved))
+    auth = {"action": "run", "ordinal": 1, "mode": "probe",
+            "approval_ref": ref, "reviewed_at": NOW.isoformat(),
+            "valid_until": (NOW + timedelta(minutes=5)).isoformat()}
+    protected_json(base.CONTROL / control.gate.AUTH_NAME, auth)
     pids = []
     atomic = control.legacy.atomic_json
 
@@ -180,7 +184,7 @@ def smoke(root, accounts):
             approved.r20_budget_id, approved.target, approved.journal_id, AT,
         ))
         ledger.initialize()
-        return ledger, control.RoleLauncher(approved, ledger, ({}, 1, 0))
+        return ledger, control.RoleLauncher(approved, ledger, (auth, 1, 0))
 
     def check_observation(role, account, pid):
         raw = json.loads((observations / role / "result.json").read_text())
@@ -205,7 +209,7 @@ def smoke(root, accounts):
     print("R20_LINUX_PROBE_PASS: two real separated roles; synthetic provider, zero DB")
 
     # Real UID/GID mismatch and child PID binding without any role call.
-    def rejected(*, uid, gid, groups, wrong_pid, reason):
+    def rejected(*, uid, gid, groups, wrong_pid, reason, changed=False):
         with control._lock("control.lock"):
             process = subprocess.Popen(
                 [str(python), "-E", "-s", "-B", "-m",
@@ -216,10 +220,14 @@ def smoke(root, accounts):
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
             )
-            raw = control._slot(approved, 1, "collect", process.pid, NOW, None, ())
+            raw = control._slot(approved, 1, "collect", process.pid, NOW, None, (),
+                                authorization=auth)
             if wrong_pid:
                 raw["child_pid"] += 1
             atomic(slot_path, raw, 0o644)
+            if changed:
+                protected_json(base.CONTROL / control.gate.AUTH_NAME,
+                               {**auth, "dashboard_ref": "changed"})
         try:
             out = control.ipc.exchange(process, b'{"mode":"probe","preview":null}',
                                        limit=base.MAX_INPUT, timeout=15)
@@ -233,6 +241,7 @@ def smoke(root, accounts):
         finally:
             control.ipc.reap(process)
             atomic(slot_path, control.DISABLED, 0o644)
+            protected_json(base.CONTROL / control.gate.AUTH_NAME, auth)
 
     for role in ("collect", "write"):
         (observations / role / "result.json").unlink()
@@ -243,8 +252,10 @@ def smoke(root, accounts):
              reason="R20_ROLE_GROUP_MISMATCH")
     rejected(uid=collector.pw_uid, gid=collector.pw_gid, groups=[], wrong_pid=True,
              reason="R20_SLOT_BINDING_MISMATCH")
+    rejected(uid=collector.pw_uid, gid=collector.pw_gid, groups=[], wrong_pid=False,
+             reason="R20_OPERATION_APPROVAL_CHANGED", changed=True)
     assert not (observations / "collect" / "result.json").exists()
-    print("R20_LINUX_ROLE_DENIAL_PASS: wrong UID, supplementary group, wrong PID")
+    print("R20_LINUX_ROLE_DENIAL_PASS: UID, groups, PID, changed operation approval")
 
     for scenario, reason in (("timeout", "CHILD_TIMEOUT"),
                              ("overflow", "R20_CHILD_OUTPUT_INVALID")):
