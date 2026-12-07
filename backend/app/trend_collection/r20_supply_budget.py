@@ -151,6 +151,7 @@ class BudgetLedger:
         self.path = path
         self.anchor = anchor
         self._active_ordinal = None
+        self._launched = set()
 
     def _names(self):
         info = self.path.lstat()
@@ -229,6 +230,17 @@ class BudgetLedger:
                 or handled != (frozenset(state.handled) if role == "collect"
                                else frozenset())):
             raise BudgetBlocked("R20_ROLE_CLAIM_MISMATCH")
+
+    def claim_role_launch(self, *, ordinal, role, approval_ref, preview_ref,
+                          handled):
+        self.assert_role_claim(
+            ordinal=ordinal, role=role, approval_ref=approval_ref,
+            preview_ref=preview_ref, handled=handled,
+        )
+        key = (ordinal, role)
+        if key in self._launched:
+            raise BudgetBlocked("R20_ROLE_LAUNCH_ALREADY_CONSUMED")
+        self._launched.add(key)
 
     def record(self, event):
         index, state = self._load()
