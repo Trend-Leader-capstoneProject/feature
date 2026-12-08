@@ -231,3 +231,31 @@ def test_launcher_checks_issue_before_request(prepared, monkeypatch):
     with pytest.raises(FileNotFoundError):
         launcher._check_locked()
     assert ledger.state().reserved_requests == 0
+
+
+def test_existing_issue_seal_accepts_new_probe_after_empty(prepared):
+    profile, retired, path = prepared
+    ledger = issuance.issue_locked()
+    common = {"ordinal": 1, "at": AT, "approval_ref": _digest(asdict(profile))}
+    ledger.record({**common, "kind": "reserve", "mode": "probe"})
+    ledger.record({**common, "kind": "collect"})
+    state = ledger.record({**common, "kind": "finish", "status": "EMPTY",
+                           "retry_not_before": None, "handled": []})
+    before = {
+        name: (path / name).read_bytes()
+        for name in (issuance.ISSUANCE_NAME, issuance.SEAL_NAME,
+                     transition.NEXT_APPROVAL_NAME, transition.TRANSITION_NAME)
+    }
+    old_markers = {file.name: file.read_bytes() for file in ledger.path.iterdir()}
+    restored = issuance.open_issued(profile, retired)
+    common = {**common, "ordinal": 2, "at": state.not_before}
+    restored.record({**common, "kind": "reserve", "mode": "probe"})
+    restored.record({**common, "kind": "collect"})
+    restored.record({**common, "kind": "write", "preview_ref": "d" * 64})
+    restored.record({**common, "kind": "finish", "status": "PROBE_COMPLETE",
+                     "retry_not_before": None, "handled": []})
+    issuance.verify_issued(profile, restored, retired)
+    assert restored.state().probe_complete and restored.state().ordinal == 2
+    assert all((path / name).read_bytes() == data for name, data in before.items())
+    assert all((ledger.path / name).read_bytes() == data
+               for name, data in old_markers.items())

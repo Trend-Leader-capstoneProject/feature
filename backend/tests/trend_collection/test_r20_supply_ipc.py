@@ -120,3 +120,17 @@ def test_live_process_limit_and_cleanup(scenario):
         ipc.reap(process)
     assert process.poll() is not None
     assert process.stdin.closed and process.stdout.closed
+
+
+@pytest.mark.parametrize("field, value", [
+    ("scope_reasons", {"UNKNOWN_RAW_TAG": 1}),
+    ("direct_methods", {"UNKNOWN_RAW_METHOD": 1}),
+    ("direct_reasons", {}),
+    ("assessed_by_hint", {"MULTI_ROOT": 999}),
+    ("multi_tag_total", 999),
+])
+def test_new_diagnostics_remain_bounded(report, field, value):
+    raw = copy.deepcopy(report)
+    raw["k1"][field] = value
+    with pytest.raises(ValueError):
+        ipc.validate_report(raw, "probe")

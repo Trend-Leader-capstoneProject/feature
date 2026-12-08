@@ -175,6 +175,8 @@ def test_category_diagnostic_preserves_legacy_and_passes_ipc():
         "raw_total": 0, "duplicate_groups": 0, "selected_count": 0,
         "pending_evidence_total": 0, "pending_proposed_total": 0,
         "outcomes": {}, "keyword_statuses": {},
+        "scope_reasons": {}, "direct_reasons": {}, "direct_methods": {},
+        "assessed_by_hint": {}, "multi_tag_total": 0,
         "eligible_by_root": dict.fromkeys(ROOT_ORDER, 0),
     }
     outcomes, report = control._decode(0, {

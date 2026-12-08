@@ -287,10 +287,8 @@ def _prepare_run_locked():
         reason = "R20_CLOCK_REVERSED"
     elif now.timestamp() < state.not_before:
         reason = "R20_COOLDOWN_ACTIVE"
-    elif (ordinal == 1) != (profile.r20_mode == "probe"):
+    elif profile.r20_mode != state.next_mode:
         reason = "R20_RUN_MODE_MISMATCH"
-    elif ordinal > 1 and not state.probe_complete:
-        reason = "R20_PROBE_NOT_COMPLETE"
     if reason is not None:
         raise diagnostics.Failure({"stage": "ADMIN_PREFLIGHT", "reason": reason},
                                   state=state)
@@ -384,6 +382,8 @@ def cycle_output(result, reports):
             output.update(stage="CYCLE", reason="R20_NO_VERIFIED_CANDIDATE")
     elif result.status == "EMPTY":
         output.update(stage="CYCLE", reason="R20_NO_ELIGIBLE_CANDIDATE")
+    elif result.status == "NO_MATCH":
+        output.update(stage="CYCLE", reason="R20_NO_VERIFIED_CANDIDATE")
     return output
 
 

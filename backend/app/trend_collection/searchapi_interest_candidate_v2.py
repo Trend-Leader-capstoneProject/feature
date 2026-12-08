@@ -14,7 +14,7 @@ from app.trend_collection import (
 )
 from app.trend_collection.searchapi_interest_classifier import ClassificationDecision
 
-VERSION = "interest-candidate-v2-review-1"
+VERSION = "interest-candidate-v2-review-2"
 ROOT_ORDER = ("FOOD", "FASHION", "BEAUTY", "ENTERTAINMENT", "IT_DIGITAL")
 WINDOW = timedelta(hours=24)
 Pair = tuple[str, str]
@@ -57,6 +57,9 @@ def policy_ref(topics: dict[str, Pair], *, keyword_trial: bool = False) -> str:
         "version": VERSION, "direct": direct.VERSION, "context": context.VERSION,
         "keyword_trial": keyword_trial, "catalog": topics,
         "types": direct.TYPE_PAIRS, "pairs": sorted(direct.V2_PAIRS),
+        "type_expressions": direct.TYPE_EXPRESSIONS,
+        "catalog_match": "nfc-casefold-whitespace-exact-unique-pair",
+        "k1_veto": ["LINKED_POLICY_CONTEXT", "LINKED_CATEGORY_CONFLICT"],
         "context_types": sorted(direct.CONTEXT_TYPES),
         "safety": sorted(direct.SAFETY_TERMS),
         "ambiguous": sorted(direct.AMBIGUOUS_TOKENS),
@@ -91,7 +94,7 @@ def _specificity(query: str, decision: ClassificationDecision) -> int:
     # Specificity is lexical, not a verified product identity or popularity.
     words = context._type_words(context._canonical(query))
     if decision.method == "CONTEXT_MATCHED" or (
-        decision.method == "CATALOG_EXACT"
+        decision.method in {"CATALOG_EXACT", "CATALOG_NORMALIZED"}
         and any(word not in direct.TYPE_PAIRS and word not in direct.PURPOSES
                 for word in words)
     ):
@@ -121,14 +124,15 @@ def assess_candidate(
         reason = "STALE_OR_FUTURE"
     elif not decision.eligible or title is None:
         reason = "DIRECT_NOT_ELIGIBLE"
-    elif keyword_trial and keywords.status in {"CONFLICT", "POLICY_CONFLICT"}:
+    elif (keywords.reason in {"LINKED_POLICY_CONTEXT", "LINKED_CATEGORY_CONFLICT"}
+          or (keyword_trial and keywords.status in {"CONFLICT", "POLICY_CONFLICT"})):
         reason = "KEYWORD_CONFLICT"
     if reason != "REVIEW":
         return CandidateAssessment(ref, key, decision, keywords, reason)
     started = lead.started_at_utc.astimezone(timezone.utc).isoformat()
     specificity = _specificity(lead.query, decision)
-    # Bind direct evidence and mode. Optional non-conflicting keywords need
-    # not be identical; K2 only adds a veto, not a positive eligibility claim.
+    # K1 vetoes explicit linked policy/category conflicts; K2 additionally
+    # compares ambiguous linked context. Neither can promote an ineligible row.
     observation = _digest({
         "query": lead.query, "case_key": key, "started_at": started,
         "active": True, "hints": sorted(lead.possible_root_codes),

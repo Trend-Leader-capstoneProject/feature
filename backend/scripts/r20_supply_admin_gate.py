@@ -128,7 +128,7 @@ def validate_authorization(raw, profile, retired, *, action, ordinal,
     if (action == "initialize" and (ordinal != 0 or profile.r20_mode != "probe")
             or action == "run" and (
                 not 1 <= ordinal <= MAX_CYCLES
-                or (ordinal == 1) != (profile.r20_mode == "probe")
+                or (ordinal == 1 and profile.r20_mode != "probe")
             )):
         raise AdminBlocked("R20_OPERATION_MODE_MISMATCH")
     profile.validate_time(now)

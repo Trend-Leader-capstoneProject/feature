@@ -99,9 +99,10 @@ def test_keyword_trial_reuses_same_row_and_never_promotes():
         row("가온", "entertainment", keywords=["가온 드라마"]),
     )
     k1, k2 = review(*rows), review(*rows, trial=True)
-    assert k1.selected[0].query == "가온 러닝화"
+    assert k1.selected[0].query == "나래 운동화"
     assert k2.selected[0].query == "나래 운동화"
     assert k1.policy_ref != k2.policy_ref
+    assert dict(k1.outcomes)["KEYWORD_CONFLICT"] == 1
     assert dict(k2.outcomes)["KEYWORD_CONFLICT"] == 1
     assert dict(k2.keyword_statuses)["PROPOSED"] == 1
     assert dict(k2.outcomes)["DIRECT_NOT_ELIGIBLE"] == 1
@@ -133,6 +134,10 @@ def test_unknown_or_mixed_out_of_scope_categories():
                     row("나래 운동화", "unknown"))
     assert result.selected == ()
     assert dict(result.outcomes) == {"OUT_OF_SCOPE": 2}
+    assert dict(result.scope_reasons) == {
+        "MIXED_ROOT_SCOPE": 1, "UNMAPPED_ONLY": 1,
+    }
+    assert result.multi_tag_total == 1
 
 
 def test_missing_optional_fields_do_not_prevent_direct_review():
@@ -160,3 +165,19 @@ def test_empty_batch():
     assert result.raw_total == 0
     assert result.selected == result.candidates == ()
     assert result.outcomes == ()
+
+
+def test_aggregate_reasons_keep_unknown_distinct_from_excluded_roots():
+    result = review(
+        row("가온", "entertainment"),
+        row("나래 운동화"),
+        row("다온", "games"),
+        row("라온", categories=["technology", "unknown"]),
+    )
+    assert dict(result.scope_reasons) == {
+        "EXCLUDED_ROOT_ONLY": 1, "MIXED_MAPPED_UNMAPPED": 1,
+    }
+    assert dict(result.direct_reasons) == {"ELIGIBLE": 1, "NO_TYPE_CONTEXT": 1}
+    assert dict(result.direct_methods) == {"CONTEXT_MATCHED": 1, "NEEDS_EVIDENCE": 1}
+    assert dict(result.assessed_by_hint) == {"ENTERTAINMENT": 1, "MULTI_ROOT": 1}
+    assert result.multi_tag_total == 1

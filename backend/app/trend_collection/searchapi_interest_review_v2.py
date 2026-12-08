@@ -11,7 +11,7 @@ from app.trend_collection import (
 )
 
 SCOPE = "SEARCHAPI_KR_INTEREST_CONTEXTUAL_V2"
-VERSION = "interest-response-review-v2-1"
+VERSION = "interest-response-review-v2-2"
 MAX_ROWS = 1024
 MAX_PENDING_SAMPLE = 10
 
@@ -39,6 +39,23 @@ class ReviewBatch:
     pending_evidence_total: int = 0
     pending_proposed_total: int = 0
     pending_evidence: tuple[PendingEvidence, ...] = field(default=(), repr=False)
+    scope_reasons: tuple[tuple[str, int], ...] = ()
+    direct_reasons: tuple[tuple[str, int], ...] = ()
+    direct_methods: tuple[tuple[str, int], ...] = ()
+    assessed_by_hint: tuple[tuple[str, int], ...] = ()
+    multi_tag_total: int = 0
+
+
+def _scope_reason(row):
+    tags = row["categories"]
+    mapped = [tag for tag in tags if tag in discovery._ALLOWED_TOPICS]
+    if not mapped:
+        return "UNMAPPED_ONLY"
+    if len(mapped) != len(tags):
+        return "MIXED_MAPPED_UNMAPPED"
+    roots = frozenset().union(*(discovery._ALLOWED_TOPICS[tag] for tag in mapped))
+    return ("MIXED_ROOT_SCOPE" if roots.intersection(candidate.ROOT_ORDER)
+            else "EXCLUDED_ROOT_ONLY")
 
 
 def _query_group(row: object) -> str | None:
@@ -88,10 +105,19 @@ def review_payload(
     outcomes: Counter[str] = Counter()
     keyword_statuses: Counter[str] = Counter()
     assessments: list[candidate.CandidateAssessment] = []
+    scope_reasons: Counter[str] = Counter()
+    direct_reasons: Counter[str] = Counter()
+    direct_methods: Counter[str] = Counter()
+    assessed_by_hint: Counter[str] = Counter()
+    multi_tag_total = 0
     pending: list[PendingEvidence] = []
     pending_proposed: list[PendingEvidence] = []
     pending_total = proposed_total = 0
     for row in rows:
+        tags = row.get("categories") if type(row) is dict else None
+        if (type(tags) is list and all(type(tag) is str for tag in tags)
+                and len(set(tags)) > 1):
+            multi_tag_total += 1
         diagnostics: Counter[str] = Counter()
         # For inactive/missing state, reuse the existing ended-trend handling.
         # For active rows, bypass only the old four-root interest filter.
@@ -106,10 +132,13 @@ def review_payload(
             if sum(diagnostics.values()) != 1:
                 raise discovery.SearchApiDiscoveryError("V2_ROW_OUTCOME_INVALID")
             outcomes.update(diagnostics)
+            if diagnostics.get("OUT_OF_SCOPE"):
+                scope_reasons[_scope_reason(row)] += 1
             continue
         lead = leads[0]
         if not lead.possible_root_codes <= set(candidate.ROOT_ORDER):
             outcomes["OUT_OF_SCOPE"] += 1
+            scope_reasons[_scope_reason(row)] += 1
             continue
         if not timedelta(0) <= now - lead.started_at_utc <= candidate.WINDOW:
             outcomes["STALE_TREND"] += 1
@@ -123,6 +152,10 @@ def review_payload(
         assessments.append(assessment)
         outcomes[assessment.reason] += 1
         keyword_statuses[assessment.keywords.status] += 1
+        direct_reasons[assessment.direct.reason_code] += 1
+        direct_methods[assessment.direct.method] += 1
+        hints = lead.possible_root_codes
+        assessed_by_hint[next(iter(hints)) if len(hints) == 1 else "MULTI_ROOT"] += 1
         # Keep only a small, transient sample for the separate Evidence track.
         # A proposal is not a verified entity, and conflicts cannot be routed.
         if (
@@ -149,4 +182,7 @@ def review_payload(
         tuple(item.candidate for item in assessments if item.candidate is not None),
         candidate.select_candidates(assessments), pending_total, proposed_total,
         tuple((pending_proposed + pending)[:MAX_PENDING_SAMPLE]),
+        tuple(sorted(scope_reasons.items())), tuple(sorted(direct_reasons.items())),
+        tuple(sorted(direct_methods.items())), tuple(sorted(assessed_by_hint.items())),
+        multi_tag_total,
     )
