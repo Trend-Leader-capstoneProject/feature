@@ -13,7 +13,7 @@ from app.trend_collection.searchapi_interest_classifier import (
     ClassificationDecision,
 )
 
-VERSION = "interest-contextual-v2-direct-1"
+VERSION = "interest-contextual-v2-direct-2"
 IT_RULES = {
     ("IT_DIGITAL", "모바일·스마트폰"): "스마트폰 태블릿",
     ("IT_DIGITAL", "PC·하드웨어"): "그래픽카드 cpu ssd",
@@ -45,6 +45,26 @@ MAX_SUBJECT_TOKENS = 4
 MAX_SUBJECT_CHARS = 80
 MAX_TOKEN_CHARS = 40
 SUBJECT_TOKEN = re.compile(r"[^\W_]+(?:[.-][^\W_]+)*(?:\+)?\Z")
+# Only whitespace variants of already approved type expressions.
+TYPE_EXPRESSIONS = {
+    "ai 모델": "ai모델", "그래픽 카드": "그래픽카드",
+    "수분 크림": "수분크림", "헤어 스타일": "헤어스타일",
+    "오드 퍼퓸": "오드퍼퓸", "네일 아트": "네일아트",
+    "젤 네일": "젤네일", "패션 스타일": "패션스타일",
+}
+
+
+def canonical_catalog_key(value):
+    if type(value) is not str or any(category(char).startswith("C") for char in value):
+        return None
+    return " ".join(normalize("NFC", value).casefold().split())
+
+
+def type_words(value):
+    text = " ".join(value.split())
+    for expression, token in TYPE_EXPRESSIONS.items():
+        text = re.sub(r"(?<!\S)" + re.escape(expression) + r"(?!\S)", token, text)
+    return tuple(text.split())
 
 
 def _decision(method, reason):
@@ -95,9 +115,7 @@ def classify_v2(
     query = normalize("NFC", raw).casefold()
     if any(term in query for term in SAFETY_TERMS):
         return _decision("POLICY_REJECTED", "TOPIC_ELIGIBILITY_UNCONFIRMED")
-    # This exact phrase is a type expression, not a model name or an alias.
-    query = re.sub(r"\bai 모델\b", "ai모델", " ".join(query.split()))
-    words = query.split()
+    words = list(type_words(query))
     if not words or len(words) > MAX_QUERY_TOKENS:
         return _decision("NEEDS_EVIDENCE", "CONTEXT_LIMIT")
     if AMBIGUOUS_TOKENS.intersection(words):
@@ -109,14 +127,21 @@ def classify_v2(
         return _decision("AMBIGUOUS_CONTEXT", "CATEGORY_CONFLICT")
     if candidates and next(iter(candidates))[0] not in hints:
         return _decision("AMBIGUOUS_CONTEXT", "CATEGORY_CONFLICT")
-    if raw in topics:
-        pair = topics[raw]
+    catalog_key = canonical_catalog_key(raw)
+    catalog_pairs = [pair for name, pair in topics.items()
+                     if canonical_catalog_key(name) == catalog_key]
+    if catalog_pairs:
+        pair = catalog_pairs[0]
         if (
-            pair not in V2_PAIRS or pair[0] not in hints
+            type(pair) is not tuple or len(pair) != 2
+            or not all(type(value) is str for value in pair)
+            or any(other != pair for other in catalog_pairs)
+            or pair not in V2_PAIRS or pair[0] not in hints
             or (candidates and pair not in candidates)
         ):
             return _decision("AMBIGUOUS_CONTEXT", "CATEGORY_CONFLICT")
-        return _eligible(pair, "CATALOG_EXACT")
+        method = "CATALOG_EXACT" if raw in topics else "CATALOG_NORMALIZED"
+        return _eligible(pair, method)
     if not candidates:
         return _decision("NEEDS_EVIDENCE", "NO_TYPE_CONTEXT")
     pair = next(iter(candidates))
