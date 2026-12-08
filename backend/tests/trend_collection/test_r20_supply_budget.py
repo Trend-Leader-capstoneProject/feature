@@ -69,7 +69,7 @@ def test_reserve_persists_before_roles_and_restart_blocks(ledger):
         event(ledger, "write", 100, preview_ref="d" * 64)
 
 
-def test_probe_cannot_be_reissued_or_supply_started_first(ledger):
+def test_empty_allows_only_new_approved_probe(ledger):
     with pytest.raises(BudgetBlocked):
         event(ledger, "reserve", 100, mode="supply")
     with pytest.raises(BudgetBlocked):
@@ -79,9 +79,28 @@ def test_probe_cannot_be_reissued_or_supply_started_first(ledger):
     event(ledger, "reserve", 100, mode="probe")
     event(ledger, "collect", 100)
     event(ledger, "finish", 100, status="EMPTY", retry_not_before=None, handled=[])
-    assert ledger.state().phase == "HOLD"
+    before = {p.name: p.read_bytes() for p in ledger.path.iterdir()}
+    state = BudgetLedger(ledger.path, ANCHOR).state()
+    assert state.phase == "IDLE" and state.next_mode == "probe"
+    assert state.ordinal == 1 and state.reserved_requests == 2
+    assert {p.name: p.read_bytes() for p in ledger.path.iterdir()} == before
     with pytest.raises(BudgetBlocked):
         event(ledger, "reserve", 100 + INTERVAL, mode="supply")
+    with pytest.raises(BudgetBlocked):
+        event(ledger, "reserve", state.not_before - 1, mode="probe")
+    with pytest.raises(BudgetBlocked, match="PROBE_MISMATCH"):
+        event(ledger, "reserve", state.not_before, mode="probe",
+              approval_ref="e" * 64)
+    state = cycle(ledger, state.not_before, "probe")
+    assert state.ordinal == 2 and state.reserved_requests == 4
+    assert state.probe_complete and state.next_mode == "supply"
+    assert all((ledger.path / name).read_bytes() == data
+               for name, data in before.items())
+    with pytest.raises(BudgetBlocked):
+        event(ledger, "reserve", state.not_before, mode="probe")
+    for i in range(4):
+        state = cycle(ledger, state.not_before, "supply", [f"{i:064x}"])
+    assert state.ordinal == 6 and state.reserved_requests == 12
 
 
 def test_cooldown_and_rate_limit(ledger):
@@ -142,3 +161,32 @@ def test_anchor_mismatch(ledger):
     different = BudgetAnchor("f" * 64, "isolated", "b" * 32, 100)
     with pytest.raises(BudgetBlocked):
         BudgetLedger(ledger.path, different).state()
+
+
+@pytest.mark.parametrize("status", ["EMPTY", "RATE_LIMITED", "NO_MATCH", "HOLD"])
+def test_probe_finish_preserves_reservation_and_deadline(ledger, status):
+    event(ledger, "reserve", 100, mode="probe")
+    event(ledger, "collect", 100)
+    if status in {"NO_MATCH", "HOLD"}:
+        event(ledger, "write", 100, preview_ref="d" * 64)
+    deadline = 100 + 2 * INTERVAL if status == "RATE_LIMITED" else None
+    state = event(ledger, "finish", 100, status=status,
+                  retry_not_before=deadline, handled=[])
+    assert state.reserved_requests == 2 and not state.probe_complete
+    assert state.phase == ("HOLD" if status == "HOLD" else "IDLE")
+    assert state.not_before == (deadline or 100 + INTERVAL)
+    if status == "HOLD":
+        with pytest.raises(BudgetBlocked):
+            event(ledger, "reserve", state.not_before, mode="probe")
+
+
+def test_six_empty_cycles_exhaust_same_budget(ledger):
+    for ordinal in range(1, 7):
+        at = ledger.state().not_before
+        event(ledger, "reserve", at, mode="probe")
+        event(ledger, "collect", at)
+        state = event(ledger, "finish", at, status="EMPTY",
+                      retry_not_before=None, handled=[])
+        assert state.ordinal == ordinal and state.reserved_requests == ordinal * 2
+    with pytest.raises(BudgetBlocked):
+        event(ledger, "reserve", state.not_before, mode="probe")
