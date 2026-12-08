@@ -290,3 +290,41 @@ def test_known_finish_persists_after_revocation(prepared):
         "retry_not_before": None, "handled": [],
     })
     assert state.phase == "IDLE" and state.reserved_requests == 2
+
+
+def test_later_probe_requires_new_ordinal_approval(prepared, monkeypatch):
+    _, ledger, auth = stage_run(prepared)
+    calls = []
+    key = "d" * 64
+
+    def invoke(self, ordinal, mode, role, **kwargs):
+        calls.append((ordinal, mode, role))
+        assert mode == "probe"
+        if ordinal == 1:
+            assert role == "collect"
+            return None
+        if role == "collect":
+            return {"scope": base.R20_SCOPE, "candidates": [{"case_key": key}]}
+        return ((key, "VERIFIED_REVIEW"),)
+
+    monkeypatch.setattr(control.RoleLauncher, "invoke", invoke)
+    result, _ = control.run_reserved_cycle()
+    assert result.status == "EMPTY"
+    now = NOW + timedelta(hours=6)
+    monkeypatch.setattr(base, "now_utc", lambda: now)
+    monkeypatch.setattr(control.time, "time", lambda: int(now.timestamp()))
+    with pytest.raises(gate.AdminBlocked, match="BINDING_MISMATCH"):
+        control.run_reserved_cycle()
+    prepared[3](gate.AUTH_NAME, {
+        **auth, "ordinal": 2, "reviewed_at": now.isoformat(),
+        "valid_until": (now + timedelta(hours=1)).isoformat(),
+        "approval_evidence_ref": "explicit second probe approval",
+        "credits_remaining": 28,
+    })
+    assert control.check()["required_credits"] == 28
+    result, _ = control.run_reserved_cycle()
+    assert result.status == "PROBE_COMPLETE"
+    assert ledger.state().ordinal == 2 and ledger.state().reserved_requests == 4
+    assert ledger.state().next_mode == "supply"
+    assert calls == [(1, "probe", "collect"), (2, "probe", "collect"),
+                     (2, "probe", "write")]
