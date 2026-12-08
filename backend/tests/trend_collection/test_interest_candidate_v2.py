@@ -52,7 +52,7 @@ def test_direct_and_trial_are_separate():
     kwargs = {"keywords": ["가온 러닝화 리콜"]}
     direct = assess("가온 러닝화", **kwargs)
     trial = assess("가온 러닝화", trial=True, **kwargs)
-    assert direct.candidate is not None
+    assert direct.candidate is None and direct.reason == "KEYWORD_CONFLICT"
     assert direct.keywords.status == "POLICY_CONFLICT"
     assert trial.candidate is None and trial.reason == "KEYWORD_CONFLICT"
     assert direct.policy_ref != trial.policy_ref
@@ -140,3 +140,18 @@ def test_no_entity_or_publication_authority():
     assert result.candidate is not None
     assert not hasattr(result.candidate, "entity_id")
     assert not hasattr(result.candidate, "proposed_status")
+
+
+def test_clear_linked_category_conflict_blocks_k1():
+    result = assess("가온 러닝화", keywords=["가온 러닝화 백팩"])
+    assert result.keywords.reason == "LINKED_CATEGORY_CONFLICT"
+    assert result.candidate is None and result.reason == "KEYWORD_CONFLICT"
+
+
+def test_ambiguous_context_remains_k2_diagnostic():
+    kwargs = {"keywords": ["가온 러닝화 비교"]}
+    direct = assess("가온 러닝화", **kwargs)
+    trial = assess("가온 러닝화", trial=True, **kwargs)
+    assert direct.keywords.reason == "LINKED_AMBIGUOUS_CONTEXT"
+    assert direct.candidate is not None
+    assert trial.candidate is None and trial.reason == "KEYWORD_CONFLICT"
