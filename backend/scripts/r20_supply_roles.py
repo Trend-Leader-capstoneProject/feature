@@ -47,7 +47,7 @@ def validate_slot(raw, profile, role, now, *, launcher_pid, child_pid):
         or raw["approval_ref"] != _digest(asdict(profile))
         or not batch._hash(raw["operation_ref"])
         or type(raw["ordinal"]) is not int or not 1 <= raw["ordinal"] <= 6
-        or (raw["ordinal"] == 1) != (profile.r20_mode == "probe")
+        or (raw["ordinal"] == 1 and profile.r20_mode != "probe")
         or type(raw["launcher_pid"]) is not int
         or raw["launcher_pid"] <= 1 or raw["launcher_pid"] != launcher_pid
         or type(raw["child_pid"]) is not int or raw["child_pid"] <= 1
