@@ -222,10 +222,10 @@ def test_run_reopens_one_ledger_and_reserves_one_cycle(prepared, monkeypatch):
     monkeypatch.setattr(type(ledger), "record", record)
     monkeypatch.setattr(control.RoleLauncher, "invoke", invoke)
     result, _ = control.run_reserved_cycle()
-    assert result.status == "EMPTY" and result.state.phase == "HOLD"
+    assert result.status == "EMPTY" and result.state.phase == "IDLE"
     assert ledger.state().reserved_requests == 2
     assert calls == ["collect"]
-    with pytest.raises(control.diagnostics.Failure, match="R20_RUN_HOLD"):
+    with pytest.raises(control.diagnostics.Failure, match="R20_COOLDOWN_ACTIVE"):
         control.run_reserved_cycle()
     assert calls == ["collect"]
 
@@ -289,4 +289,4 @@ def test_known_finish_persists_after_revocation(prepared):
         **common, "kind": "finish", "status": "EMPTY",
         "retry_not_before": None, "handled": [],
     })
-    assert state.phase == "HOLD" and state.reserved_requests == 2
+    assert state.phase == "IDLE" and state.reserved_requests == 2
