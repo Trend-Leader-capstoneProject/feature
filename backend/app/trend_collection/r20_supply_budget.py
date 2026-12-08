@@ -61,6 +61,10 @@ class BudgetState:
     preview_ref: str | None = None
 
     @property
+    def next_mode(self):
+        return "supply" if self.probe_complete else "probe"
+
+    @property
     def reserved_requests(self):
         return self.ordinal * REQUESTS_PER_CYCLE
 
@@ -77,8 +81,7 @@ def _advance(state, event):
                 or state.ordinal >= MAX_CYCLES
                 or type(event["ordinal"]) is not int
                 or event["ordinal"] != state.ordinal + 1
-                or event["mode"] != ("probe" if state.ordinal == 0 else "supply")
-                or (state.ordinal != 0 and not state.probe_complete)
+                or event["mode"] != state.next_mode
                 or not _hash(event["approval_ref"])):
             raise BudgetBlocked("R20_RESERVATION_BLOCKED")
         return BudgetState(event["ordinal"], "RESERVED", now, state.not_before,
@@ -108,22 +111,24 @@ def _advance(state, event):
         if (type(handled) is not list or len(handled) > 5
                 or not all(_hash(key) for key in handled)
                 or len(set(handled)) != len(handled)
-                or (handled and (state.ordinal == 1 or state.phase != "WRITE"))):
+                or (handled and (not state.probe_complete or state.phase != "WRITE"))):
             raise BudgetBlocked("R20_OUTCOME_INVALID")
         valid = {"HOLD"}
         if state.phase == "COLLECT":
             valid |= {"EMPTY", "RATE_LIMITED"}
         if state.phase == "WRITE":
-            valid |= {"RATE_LIMITED", "PROBE_COMPLETE" if state.ordinal == 1
-                      else "COMPLETED"}
+            valid |= {"RATE_LIMITED", "NO_MATCH",
+                      "COMPLETED" if state.probe_complete else "PROBE_COMPLETE"}
         if (type(status) is not str or status not in valid
                 or (status == "RATE_LIMITED" and (
                     not _time(deadline) or deadline < now))
-                or (status != "RATE_LIMITED" and deadline is not None)):
+                or (status != "RATE_LIMITED" and deadline is not None)
+                or (status == "NO_MATCH" and handled)):
             raise BudgetBlocked("R20_OUTCOME_INVALID")
-        # A failed/empty first probe cannot authorize a supply cycle.
+        # Confirmed EMPTY/429 retain their original reservation and cooldown.
+        # Explicit HOLD and unfinished reservations remain blocking.
         complete = state.probe_complete or status == "PROBE_COMPLETE"
-        phase = "HOLD" if status == "HOLD" or not complete else "IDLE"
+        phase = "HOLD" if status == "HOLD" else "IDLE"
         return BudgetState(state.ordinal, phase, now,
                            max(state.not_before, now + INTERVAL, deadline or 0),
                            complete, None,
@@ -211,8 +216,15 @@ class BudgetLedger:
         if not names or self._read(names[0]) != asdict(self.anchor):
             raise BudgetBlocked("R20_ANCHOR_MISMATCH")
         state = BudgetState(0, "IDLE", 0, self.anchor.not_before, False)
+        probe_ref = None
         for name in names[1:]:
-            state = _advance(state, self._read(name))
+            event = self._read(name)
+            updated = _advance(state, event)
+            if event["kind"] == "reserve" and event["mode"] == "probe":
+                if probe_ref is not None and event["approval_ref"] != probe_ref:
+                    raise BudgetBlocked("R20_ISSUANCE_PROBE_MISMATCH")
+                probe_ref = event["approval_ref"]
+            state = updated
         return len(names), state
 
     def state(self):
@@ -253,6 +265,9 @@ class BudgetLedger:
         index, state = self._load()
         updated = _advance(state, event)
         kind = event["kind"]
+        if (kind == "reserve" and event["mode"] == "probe" and state.ordinal
+                and event["approval_ref"] != self.probe_approval_ref()):
+            raise BudgetBlocked("R20_ISSUANCE_PROBE_MISMATCH")
         if kind != "reserve" and self._active_ordinal != state.ordinal:
             raise BudgetBlocked("R20_PENDING_RESTART_BLOCKED")
         self._append(index, event)
