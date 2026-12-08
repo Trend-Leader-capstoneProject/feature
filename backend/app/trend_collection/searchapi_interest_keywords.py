@@ -1,6 +1,5 @@
 """R20-A2 same-observation keyword diagnostics; no publication authority."""
 
-import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from unicodedata import category, normalize
@@ -14,9 +13,10 @@ from app.trend_collection.searchapi_interest_contextual_v2 import (
     SAFETY_TERMS,
     TYPE_PAIRS,
     classify_v2,
+    type_words,
 )
 
-VERSION = "interest-keywords-context-1"
+VERSION = "interest-keywords-context-2"
 MAX_KEYWORDS = 32
 CONTEXT_PURPOSES = PURPOSES | {"등장인물", "다시보기", "예고편", "줄거리"}
 Pair = tuple[str, str]
@@ -94,7 +94,7 @@ def _bound(lead: TrendingLead, record: object) -> bool:
 
 
 def _type_words(value: str) -> tuple[str, ...]:
-    return tuple(re.sub(r"\bai 모델\b", "ai모델", value).split())
+    return type_words(value)
 
 
 def _pairs(words: tuple[str, ...]) -> set[Pair]:
