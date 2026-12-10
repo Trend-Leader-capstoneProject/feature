@@ -72,6 +72,8 @@ Lightsail 방화벽(IPv4/IPv6 각각), 호스트 방화벽 및 Docker 포트 공
 | frontend/.env | Expo 개발 API 주소 관련 값 |
 | 배포 빌드용 환경변수 | 명시적인 HTTPS API Base URL, 서버 측 Secret은 포함 금지 |
 
+DB 통합 회귀 전 `backend/.env.test`의 `TEST_DATABASE_URL` 및 독립 승인값 `TEST_MIGRATION_ALLOWED_{HOST,PORT,DATABASE,USER}`, `DEMO_SEED_ALLOWED_{HOST,PORT,DATABASE,CURRENT_USER}`를 확인한다. Migration USER는 URL 사용자명, Seed CURRENT_USER는 실제 MariaDB 인증 계정(`user@host`)이다. 승인값은 URL에서 자동 추출하지 않고 관리자가 확인한 격리 대상만 입력한다. 3307/3308의 `trend_leader_test`만 Migration 대상이며 3309 일반 DB 및 별도 Writer 시험 DB를 사용하지 않는다. 기존 데이터 보존 및 동시 사용 여부를 먼저 확인한다. 일반 회귀는 backend에서 `python -m pytest -q --ignore=tests/responses_web_search --ignore=tests/responses_web_search_s1`로 실행하고 S0/S1은 Current Work의 독립 프로세스 명령을 따른다. 실제 환경값/비밀번호는 커밋하지 않는다.
+
 개인 Windows 예시(기존 파일에서 해당 항목만 확인, 나머지 값은 유지):
 
 ~~~dotenv
@@ -189,6 +191,14 @@ $env:MIGRATION_DB_PASSWORD_FILE = '<protected-absolute-path>'
 - 보호된 논리 백업 및 실제 복원, 기존 3308 서버의 별도 복구 DB에서 Migration·전용 권한을 검증한 후 일반 3309에 별도 승인으로 적용했다.
 - 최종 b7f2c81d9e04, 17개 테이블, 사용자 4명 보존, 프로필 4개 Backfill, 변경 대상 외 기존 데이터 보존이 보고되었다. 사용자는 이후 실기기 신규 기능 검증을 수행했다. 전체 회귀 테스트 및 개별 인증 경로 모두의 PASS를 의미하지 않는다.
 - 3308 복구 DB 및 3311 임시 환경은 정리 후보이며 삭제 완료가 확인되지 않았다. 실제 백업·Evidence·Secret은 보호된 Git 외부 위치에 유지한다. 원본 데이터/Secret을 문서 저장소에 커밋하지 않는다.
+
+### 4.5 Related News 적용 순서 (2026-11-26, PR #140)
+
+- 목표 Revision `d3a9f27c6b41`, 이전 Revision `b7f2c81d9e04`. 신규 `trend_related_articles`만 생성하는 additive Migration. 기존 카드/출처/회원 데이터 보존, 백필 없음. 실제 로컬 적용은 사용자 승인 범위의 3309에 한정하며 기존 보호 백업·전용 Migration 계정 및 대상 신원을 확인한다.
+- 새 목록 API는 비어 있지 않은 목록에서 신규 테이블을 Batch 조회하므로 **Migration → 실제 API Runtime 계정의 신규 테이블 SELECT 확인 → Backend 실행본 갱신 → API/Expo 검증** 순서를 지킨다. API 계정 권한 부족 시 해당 테이블 SELECT만 관리자 권한으로 추가하며, 기존 Writer V1에는 신규 기사 테이블 권한을 추가하지 않는다.
+- 2026-11-26 초기 로컬 정책은 C+D-1 및 기존 2회 요청 scope였다. 2026-11-30 사용자 별도 승인 및 실측으로 WSL local/3309에 IGDB diversity cover, Godot icon, SearchApi Wikidata related 결합 Scope를 적용했다. Writer의 `trend_related_articles` SELECT/INSERT만 추가, OSEN 한정 직접 링크(제목 NULL), 기존 승인 만료·Journal·Scheduler state/cursor 보존. 기존 scope로 복귀할 때 신규 GRANT/profile/runtime 정합성을 함께 확인하고 신규 COMMITTED/상태를 과거 백업으로 되돌리지 않는다. 실제 신규 공급과 Android 검증은 별도. Lightsail은 최대 28일 비영리 시연으로 별도 승인하고 로컬 helper/승인/Secret/Journal을 그대로 복사하지 않는다.
+- Lightsail은 실제 대상·DB Revision·릴리스 이미지·권한 및 보호 운영 Migration 승인 별도 확인. 현재 migration_guard APPLY 차단을 우회하지 않는다. 로컬 DB 백업이나 승인 파일을 그대로 클라우드에 복사하지 않는다.
+- APK는 `frontend/eas.json`의 기존 `exhibition`(preview 환경, 내부 배포 APK) 프로필을 유지한다. 실제 승인된 HTTPS API 주소(`EXPO_PUBLIC_API_BASE_URL=https://<approved-domain>/api`)를 EAS preview 환경에서 확인하고, 패키지 ID·서명/기존 인증 계약 유지. 새 APK의 `related_articles` 누락 호환 및 새 API의 additive 배열로 버전 차이 완화, 신규 UI는 재빌드 필요. DB와 HTTPS API 검증 후 APK 빌드·설치·로그인/전체·개인화/외부 링크 실기기 확인. 실제 빌드/배포 성공을 사전 보장하지 않음.
 
 ## 5. AWS Lightsail 배포에서 달라지는 판단
 
