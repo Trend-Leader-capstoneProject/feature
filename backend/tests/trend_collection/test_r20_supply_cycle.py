@@ -100,23 +100,24 @@ def test_empty_and_rate_reserve_without_writer(ledger):
         pytest.fail("writer must not run")
 
     result = run(ledger, lambda *_: None, forbidden)
-    assert result.state.reserved_requests == 2 and result.state.phase == "HOLD"
-    with pytest.raises(BudgetBlocked):
-        run(ledger, forbidden, forbidden)
+    assert result.state.reserved_requests == 2 and result.state.phase == "IDLE"
+    assert result.status == "EMPTY" and not result.state.probe_complete
+    next_result = run(ledger, lambda *_: None, forbidden)
+    assert next_result.state.ordinal == 2 and next_result.state.reserved_requests == 4
 
 
-def test_probe_no_confirmation_holds(ledger):
+def test_probe_no_confirmation_is_confirmed_no_match(ledger):
     preview = collect(row("가온 운동화")).preview
     key = preview["candidates"][0]["case_key"]
     result = run(ledger, lambda *_: preview,
                  lambda *_: ((key, "NOT_CONFIRMED"),))
-    assert result.state.phase == "HOLD"
+    assert result.status == "NO_MATCH" and result.state.phase == "IDLE"
     assert not result.state.probe_complete
 
 
 def test_rate_limit_keeps_deadline(ledger):
     result = run(ledger, lambda *_: RateHold(90000), lambda *_: None)
-    assert result.state.phase == "HOLD" and result.state.not_before == 90000
+    assert result.state.phase == "IDLE" and result.state.not_before == 90000
 
 
 def test_partial_write_stops_and_retains_handled(ledger):

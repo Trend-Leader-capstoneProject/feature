@@ -1,6 +1,5 @@
 """R20-A2 same-observation keyword diagnostics; no publication authority."""
 
-import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from unicodedata import category, normalize
@@ -14,9 +13,10 @@ from app.trend_collection.searchapi_interest_contextual_v2 import (
     SAFETY_TERMS,
     TYPE_PAIRS,
     classify_v2,
+    type_words,
 )
 
-VERSION = "interest-keywords-context-1"
+VERSION = "interest-keywords-context-3"
 MAX_KEYWORDS = 32
 CONTEXT_PURPOSES = PURPOSES | {"등장인물", "다시보기", "예고편", "줄거리"}
 Pair = tuple[str, str]
@@ -94,7 +94,7 @@ def _bound(lead: TrendingLead, record: object) -> bool:
 
 
 def _type_words(value: str) -> tuple[str, ...]:
-    return tuple(re.sub(r"\bai 모델\b", "ai모델", value).split())
+    return type_words(value)
 
 
 def _pairs(words: tuple[str, ...]) -> set[Pair]:
@@ -124,6 +124,7 @@ def analyze_keywords(
     if direct.eligible:
         direct_pair = (direct.parent_code, direct.child_name)
         observed_pairs.add(direct_pair)
+    clear_pairs = set(observed_pairs)
     proposals: set[Pair] = set()
     exact = related = unrelated = support = 0
     policy_conflict = relation_conflict = context_conflict = False
@@ -145,9 +146,12 @@ def analyze_keywords(
             relation_conflict = True
             continue
         extension = _type_words(" ".join(words[size:] if prefix else words[:-size]))
+        extension_pairs = _pairs(extension)
         if AMBIGUOUS_TOKENS.intersection(extension):
             context_conflict = True
-        observed_pairs.update(_pairs(extension))
+        else:
+            clear_pairs.update(extension_pairs)
+        observed_pairs.update(extension_pairs)
         # Unknown residual words may express a different subject. They do not
         # provide positive context even when a known type occurs beside them.
         if all(
@@ -162,9 +166,18 @@ def analyze_keywords(
                 support += 1
     roots = {root for root, _ in observed_pairs}
     specific = {pair for pair in observed_pairs if pair[1] != "기타"}
+    clear_roots = {root for root, _ in clear_pairs}
+    clear_specific = {pair for pair in clear_pairs if pair[1] != "기타"}
+    clear_conflict = direct.eligible and (
+        not clear_roots <= lead.possible_root_codes
+        or len(clear_roots) > 1 or len(clear_specific) > 1
+    )
     status, reason, pair = "NO_TYPE_CONTEXT", None, None
     if policy_conflict:
         status, reason = "POLICY_CONFLICT", "LINKED_POLICY_CONTEXT"
+    elif clear_conflict:
+        # A separate unambiguous conflict cannot be hidden by vague context.
+        status, reason = "CONFLICT", "LINKED_CATEGORY_CONFLICT"
     elif relation_conflict:
         status, reason = "CONFLICT", "MULTIPLE_RELATION_BOUNDARIES"
     elif context_conflict:

@@ -205,3 +205,13 @@ def test_wrong_preview_blocked_before_client(monkeypatch):
 def test_existing_writer_rejects_ordinary_snapshot_for_r20_profile():
     with pytest.raises(SupplyBlocked, match="R20_SCOPE_NOT_APPROVED"):
         base._assert_current(profile(), object())
+
+
+def test_later_probe_slot_is_bound_to_probe_profile():
+    approved = profile("probe")
+    raw = {**slot(approved, preview()), "ordinal": 2}
+    assert roles.validate_slot(raw, approved, "write", NOW,
+                               launcher_pid=123, child_pid=124) == raw
+    with pytest.raises(SupplyBlocked):
+        roles.validate_slot({**raw, "mode": "supply"}, approved, "write", NOW,
+                            launcher_pid=123, child_pid=124)

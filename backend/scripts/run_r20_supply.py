@@ -26,6 +26,11 @@ def report(comparison, *, probe):
             "selected_count": len(value.selected),
             "pending_evidence_total": value.pending_evidence_total,
             "pending_proposed_total": value.pending_proposed_total,
+            "scope_reasons": dict(value.scope_reasons),
+            "direct_reasons": dict(value.direct_reasons),
+            "direct_methods": dict(value.direct_methods),
+            "assessed_by_hint": dict(value.assessed_by_hint),
+            "multi_tag_total": value.multi_tag_total,
         }
     if probe:
         # Explicit nonpublishing diagnostic only. No raw keyword arrays.

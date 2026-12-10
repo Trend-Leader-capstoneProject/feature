@@ -31,8 +31,23 @@ KEYWORDS = frozenset({
 })
 COUNTS = frozenset({
     "raw_total", "duplicate_groups", "selected_count",
-    "pending_evidence_total", "pending_proposed_total",
+    "pending_evidence_total", "pending_proposed_total", "multi_tag_total",
 })
+SCOPE_REASONS = frozenset({
+    "UNMAPPED_ONLY", "MIXED_MAPPED_UNMAPPED",
+    "MIXED_ROOT_SCOPE", "EXCLUDED_ROOT_ONLY",
+})
+DIRECT_REASONS = frozenset({
+    "OUT_OF_SCOPE", "INVALID_QUERY", "TOPIC_ELIGIBILITY_UNCONFIRMED",
+    "CONTEXT_LIMIT", "AMBIGUOUS_QUERY_CONTEXT", "CATEGORY_CONFLICT",
+    "NO_TYPE_CONTEXT", "NO_MATCHING_CONTEXT", "AMBIGUOUS_TYPE",
+    "UNCONFIRMED_SUBJECT_CONTEXT", "ELIGIBLE",
+})
+DIRECT_METHODS = frozenset({
+    "REJECTED", "POLICY_REJECTED", "NEEDS_EVIDENCE", "AMBIGUOUS_CONTEXT",
+    "CATALOG_EXACT", "CATALOG_NORMALIZED", "RULE_EXACT", "CONTEXT_MATCHED",
+})
+HINTS = frozenset(ROOT_ORDER) | {"MULTI_ROOT"}
 
 
 def _invalid():
@@ -55,6 +70,7 @@ def _counts(raw, allowed, limit, *, exact=False):
 def _summary(raw):
     if (type(raw) is not dict or raw.keys() != COUNTS | {
             "outcomes", "keyword_statuses", "eligible_by_root",
+            "scope_reasons", "direct_reasons", "direct_methods", "assessed_by_hint",
     } or not all(_count(raw[key], MAX_ROWS) for key in COUNTS)):
         _invalid()
     total = raw["raw_total"]
@@ -63,7 +79,14 @@ def _summary(raw):
             <= total
             or _counts(raw["outcomes"], OUTCOMES, total) != total):
         _invalid()
-    _counts(raw["keyword_statuses"], KEYWORDS, total)
+    assessed = _counts(raw["keyword_statuses"], KEYWORDS, total)
+    if (raw["multi_tag_total"] > total
+            or _counts(raw["scope_reasons"], SCOPE_REASONS, total)
+            != raw["outcomes"].get("OUT_OF_SCOPE", 0)
+            or _counts(raw["direct_reasons"], DIRECT_REASONS, assessed) != assessed
+            or _counts(raw["direct_methods"], DIRECT_METHODS, assessed) != assessed
+            or _counts(raw["assessed_by_hint"], HINTS, assessed) != assessed):
+        _invalid()
     eligible = _counts(raw["eligible_by_root"], set(ROOT_ORDER), total, exact=True)
     if (eligible != raw["outcomes"].get("REVIEW", 0)
             or not _count(raw["selected_count"], min(eligible, len(ROOT_ORDER)))):
@@ -117,7 +140,10 @@ def validate_report(raw, mode):
             or raw.keys() != expected):
         _invalid()
     direct, contextual = _summary(raw["k1"]), _summary(raw["k2"])
-    if any(direct[key] != contextual[key] for key in ("raw_total", "duplicate_groups")):
+    if any(direct[key] != contextual[key] for key in (
+        "raw_total", "duplicate_groups", "multi_tag_total", "scope_reasons",
+        "direct_reasons", "direct_methods", "assessed_by_hint",
+    )):
         _invalid()
     if mode == "probe":
         _sample(raw["pending_evidence"], contextual)

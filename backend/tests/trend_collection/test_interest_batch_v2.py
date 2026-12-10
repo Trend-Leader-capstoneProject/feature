@@ -110,8 +110,9 @@ def test_k2_conflict_and_no_promotion_same_response():
     rows = (row("가온 러닝화", keywords=["가온 러닝화 리콜"]),
             row("가온", "entertainment", keywords=["가온 드라마"]))
     batch = collect(*rows)
-    assert len(batch.comparison.direct.selected) == 1
+    assert batch.comparison.direct.selected == ()
     assert batch.comparison.contextual.selected == ()
+    assert batch.preview is None
     trial = collect(row("가온 러닝화"), keyword_trial=True)
     result = verify(trial.preview, *rows, keyword_trial=True)
     assert result.verified == ()

@@ -113,9 +113,10 @@ def run_cycle(
                       if status in {"COMMITTED", "SKIP_EXISTING_RELEASE"})
     if outcomes[-1][1] == "HOLD":
         return finish("HOLD", completed=completed, outcomes=outcomes)
-    if mode == "probe":
-        status = ("PROBE_COMPLETE" if any(value == "VERIFIED_REVIEW"
-                  for _, value in outcomes) else "HOLD")
+    if all(value == "NOT_CONFIRMED" for _, value in outcomes):
+        status = "NO_MATCH"
+    elif mode == "probe":
+        status = "PROBE_COMPLETE"
     else:
         status = "COMPLETED"
     return finish(status, completed=completed, outcomes=outcomes)

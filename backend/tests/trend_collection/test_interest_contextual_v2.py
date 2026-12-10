@@ -96,3 +96,27 @@ def test_legacy_policy_unchanged():
     item = lead("RTX 5090 그래픽카드", "IT_DIGITAL")
     assert not classify(item, {}, contextual=True).eligible
     assert classify_v2(item, {}).eligible
+
+
+@pytest.mark.parametrize("query, root, child", [
+    ("가온 그래픽 카드", "IT_DIGITAL", "PC·하드웨어"),
+    ("가온 수분 크림", "BEAUTY", "스킨케어"),
+    ("가온 오드 퍼퓸", "BEAUTY", "향수"),
+    ("가온 네일 아트", "BEAUTY", "네일"),
+])
+def test_verified_type_spacing(query, root, child):
+    result = classify_v2(lead(query, root), {})
+    assert (result.parent_code, result.child_name) == (root, child)
+
+
+def test_normalized_catalog_is_exact_and_collision_safe():
+    topics = {"Gaon Title": ("ENTERTAINMENT", "드라마")}
+    item = lead("GAON  TITLE", "ENTERTAINMENT")
+    assert classify_v2(item, topics).method == "CATALOG_NORMALIZED"
+    assert not classify_v2(lead("Gaon Titles", "ENTERTAINMENT"), topics).eligible
+    assert not classify_v2(lead("Gaon Title", "FOOD"), topics).eligible
+    same = {**topics, "gaon title": ("ENTERTAINMENT", "드라마")}
+    assert classify_v2(item, same).eligible
+    conflict = {**topics, "gaon title": ("ENTERTAINMENT", "영화")}
+    assert not classify_v2(item, conflict).eligible
+    assert not classify_v2(lead("Gaon Title", "ENTERTAINMENT"), conflict).eligible
