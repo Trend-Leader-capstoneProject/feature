@@ -64,7 +64,8 @@ def _verify_memory_database(conn: Connection) -> None:
         raise FixtureBlocked("FIXTURE_FOREIGN_KEYS_DISABLED")
 
 
-def _category_id(conn: Connection, parent=PARENT, child=CHILD, *, lock=False) -> int:
+def _category_id(conn: Connection, parent=PARENT, child=CHILD, *,
+                 lock=False, detailed=False) -> int:
     rows = conn.execute(text(
         "SELECT c.category_id, c.category_name, c.category_code, c.is_active, "
         "p.category_code, p.parent_id, p.is_active FROM categories c "
@@ -72,9 +73,21 @@ def _category_id(conn: Connection, parent=PARENT, child=CHILD, *, lock=False) ->
         "WHERE p.category_code = :parent AND c.category_name = :child LIMIT 2"
         + (" LOCK IN SHARE MODE" if lock else "")
     ), {"parent": parent, "child": child}).all()
-    if len(rows) != 1 or tuple(rows[0][1:]) != (child, None, 1, parent, None, 1):
-        raise FixtureBlocked("FIXTURE_CATEGORY_MISSING_OR_AMBIGUOUS")
-    return rows[0][0]
+    if not rows:
+        reason = "CATEGORY_MISSING"
+    elif len(rows) != 1:
+        reason = "CATEGORY_AMBIGUOUS"
+    elif (rows[0][1], rows[0][2], rows[0][4], rows[0][5]) != (
+        child, None, parent, None,
+    ):
+        reason = "CATEGORY_STRUCTURE_MISMATCH"
+    elif (rows[0][3], rows[0][6]) != (1, 1):
+        reason = "CATEGORY_INACTIVE"
+    else:
+        return rows[0][0]
+    raise FixtureBlocked(
+        reason if detailed else "FIXTURE_CATEGORY_MISSING_OR_AMBIGUOUS",
+    )
 
 
 def _stage_batch(conn: Connection) -> None:

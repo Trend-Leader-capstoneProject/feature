@@ -91,6 +91,16 @@ R13 및 R16 보류. R11 Pilot 1 6회 요청 중 5회 정상/FOOD child 응답 �
 - **EXP-R15 A안**: 기존 Rising 우선, Top 보충, 후보당 실제 provider position/score 불변. 동일 그룹에서 명시적 개별 게임/작품/전문 기업·포털 유형 우선, 나머지 기존 제안 다음, 알려진 일반 개념·품목/제목=유형 마지막. 공통 순수 heuristic을 evidence_order 및 select_for_review 회원 선택에 적용하되 반환 순서는 기존 Rising→Top 및 원래 position으로 유지. 이미 적격인 일반 주제 fallback 허용, heuristic은 구체성 증명·인기순위가 아님. 기존 8 attempts/Rising6/eligible5/IGDB5, 동일 ID·제목·entity 충돌 차단 및 Writer fresh preview 교집합 재검증 유지. Top-first 교차 그룹 정책 미채택. DTO/envelope/projection/DB/TTL/권한·Journal 변경 없음.
 - 실제 공급량 및 사용자 정보 가치 향상은 미검증. 기존 4 Cycle/24 선예약 소진, Pilot1 별도 6/6 시도 소진, 운영 승인·Timer 중지 유지. 이 승인은 제품 코드/합성 테스트/CI 및 기능 브랜치 반영에 한정; 신규 외부 공급 호출/운영 DB·예산·배포·dev merge 금지.
 
+## 2026-12-06 사용자 승인 — EXP-R18/R19 통합 Final Design Review
+
+R18-A 승인(PR #151 통합) 유지. R18-B는 기존 공급원 내 안전한 Wikidata 대체 binding 미확보로 구현 없이 종료; R18-C는 실제 GAME 공급 부족 및 Explore 종료 확인 후에만 별도 승인으로 검토(FR-R18-A01/A04 필수 해결). R17 진단 및 B-3 판단은 별도 운영 승인. 신규 공급원/범용 Collector/Coordinator/병렬 공급/Cache·Batch/AI 분석/대규모 Schema·API 변경 제외.
+
+- **F01~F05:** SearchApi 중심, R15 동일 그룹 내 구체 후보 우선·Rising 우선·일반 fallback·Wikidata 독립 검증 및 기존 요청 상한 유지. IGDB 독립 Visits는 별도 신호 및 조건부 운영, Godot 특정 릴리스 보존. 관측 신호·대상·콘텐츠 맥락·유행 원인 분리.
+- **F06/F08 — R19 최소 Frontend (구현 승인):** 기존 getExploreKoreanGloss의 정확한 원문 제목/ETC+6 cat URL/단일 root·child 일치 7개 조합만 일반 검색 관심 주제 안내(이 관측만으로 구체 인기 대상 미확인) 추가; 미등록/불일치/복합/기타 출처 추론 금지. 기존 원문·한국어 참고·관측 요약·검색어·링크·이미지·기사 gate 보존. TrendCard last_collected_at 표현은 '최근 수집'(Local Time/invalid fallback 유지). LatestTrendScreen index+1 번호는 '목록 n'으로 명확화, 맞춤 목록 순번 미표시 유지; 이전 화면 확정안의 #n/최근 업데이트 문구만 이 승인으로 대체하며 정렬/페이지/필터/번호 계산 계약 불변. API/DB/공급/권한/새 의존성 변경 없음.
+- **F07:** L3-B 적격 실제 직접 콘텐츠 확보 전 구현 보류. 기존 비게시 평가 적격0; 단순 키워드·일반 주제와 개별 제품 기사 연결 금지. 대상·분야·시각·권리·독립 재검증·source/observation binding·refresh·48h·최소권한 확정 전 저장/노출 금지. 기존 legacy 기사 gate 및 검색 fallback 유지.
+- **F09/F10:** Q1 일반 / Q2 구체 대상 / Q3 구체 대상+검증된 맥락 정성 평가(신규 필드 아님, Q4 인과 설명 제외). 과거 WSL Explore 신규9 중 Q1 7/Q2 2(22.2%)는 기준선, 현재 데이터 아님. 시연 시점 실제 유효·고유 비DEMO 데이터 6개 분야 각1(6), 권장 각2(12); Explore Q2+ 권장50%, Q3 권장1건(필수 아님). Explore 비율에 IGDB/Godot/DEMO 혼합 금지, 전체 분야 충족은 별도 합산. 기존30 목표 미달 기록 보존. 기존 Level2/L3-A Acceptance 반복 구현 불필요, 최종 APK/Android에서 대상·신호·구체성·출처/링크·시각/순번·fallback·이미지·긴 문구·빈 상태·전체/맞춤 및 핵심 인증/관심사 흐름·API 일치·DEMO 구분·만료/HIDDEN 비노출 확인. N/A와 실패 구분, 실제 품질 미달 별도 보고.
+- **F11/F12:** 기존 권리/예산/48h TTL 및 공급원별 정책/독립 Writer/Journal/HOLD/GRANT/승인 경계 유지. 공급 부족을 허위 데이터·검증 완화로 보충하지 않는다. 2차 시연 완료 중심 Feature Freeze, 신규 기능 확장 제외. 이번 승인 범위는 설계·최소 Frontend/회귀 테스트·기능 브랜치 PR; 실제 외부 검사/공급·DML·배포·dev merge 별도 승인. R19 안내 자체를 실제 데이터 구체성 개선 완료로 판정하지 않는다.
+
 ## 2026-12-03 사용자 승인 — Lightsail 후속 공급 보호 계약 (EXP-BUD-01)
 
 기존 WSL 초기 4 Cycle/24회 선예약 종료 및 Journal 10 COMMITTED 보존. 사용자 실측 잔여46, 최종 시연 Lightsail, 날짜 미확정. 신규 후속 A/B 2 Cycle 최대12회만 코드/합성 시험 승인. 실제 공급·DB·권한·Timer·배포·merge 미승인. R13/R16/R11 운영 전환 및 L3-B 직접 링크 구현 보류.

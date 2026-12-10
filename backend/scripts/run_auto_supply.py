@@ -23,6 +23,7 @@ from sqlalchemy.engine import URL, Connection
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.pool import NullPool
 
+from app.trend_collection import r20_supply_diagnostics as r20_diagnostics
 from app.trend_collection.explore_followup_budget import (
     APPROVAL_END,
     FOLLOWUP_SCOPE,
@@ -56,6 +57,8 @@ from app.trend_collection.searchapi_interest import (
     WikidataRelatedInterestAdapter,
     WikidataRelatedInterestSnapshot,
 )
+from app.trend_collection.searchapi_interest_review_v2 import SCOPE as R20_SCOPE
+from app.trend_collection.searchapi_interest_snapshot_v2 import R20InterestSnapshot
 from app.trend_collection.searchapi_related_articles import (
     ArticleLinkRule,
     parse_article_rules,
@@ -81,9 +84,14 @@ from app.trend_collection.wikidata_client import (
     WikidataClient,
     WikidataRateLimited,
 )
+from scripts.ap3_writer_isolation import IsolationError
 from scripts.ap3_writer_journal import JournalBlocked, SyntheticJournal
 from scripts.ap3_writer_observation import check_table_grants
-from scripts.ap3_writer_transaction import _category_id, insert_trend_item
+from scripts.ap3_writer_transaction import (
+    FixtureBlocked,
+    _category_id,
+    insert_trend_item,
+)
 
 PROFILE = "AUTO-TREND-MVP"
 VERSION = "AUTO_V1"
@@ -177,13 +185,23 @@ class FollowupProfile(ApprovedProfile):
     followup_budget: FollowupBudget
 
 
-def parse_profile(raw, now: datetime, *, explore=False) -> ApprovedProfile:
+@dataclass(frozen=True, slots=True)
+class R20Profile(ApprovedProfile):
+    r20_budget_id: str
+    r20_mode: str
+
+
+def parse_profile(raw, now: datetime, *, explore=False, r20=False) -> ApprovedProfile:
     """Schema/meaning check only. Trust comes from protected file + principal."""
+    if explore and r20:
+        raise SupplyBlocked("APPROVAL_MODE_MISMATCH")
     if type(raw) is not dict or raw.get("enabled") is not True:
         raise SupplyBlocked("OPERATION_DISABLED")
     # Only the explicit new Explore profile variant can carry a grant.
     extended = explore and "followup_budget" in raw
-    profile_type = FollowupProfile if extended else ApprovedProfile
+    profile_type = R20Profile if r20 else (
+        FollowupProfile if extended else ApprovedProfile
+    )
     keys = set(profile_type.__dataclass_fields__)
     if set(raw) != keys | {"enabled", "profile_id", "policy_version"}:
         raise SupplyBlocked("APPROVAL_SCHEMA_MISMATCH")
@@ -192,12 +210,23 @@ def parse_profile(raw, now: datetime, *, explore=False) -> ApprovedProfile:
     sources = raw["sources"]
     if type(sources) is not list or not 1 <= len(sources) <= len(ADAPTERS):
         raise SupplyBlocked("SOURCE_SCOPE_NOT_APPROVED")
+    if r20 and len(sources) != 1:
+        raise SupplyBlocked("R20_EXCLUSIVE_SCOPE_REQUIRED")
     if explore and len(sources) != 1:
         raise SupplyBlocked("EXPLORE_EXCLUSIVE_SCOPE_REQUIRED")
     approved = []
     for entry in sources:
         if type(entry) is not dict:
             raise SupplyBlocked("SOURCE_SCOPE_NOT_APPROVED")
+        if r20:
+            if (set(entry) != {"source_id", "scope", "rights", "rights_ref"}
+                    or entry["source_id"] != INTEREST_SOURCE_ID
+                    or entry["scope"] != R20_SCOPE or entry["rights"] != RIGHTS):
+                raise SupplyBlocked("R20_SCOPE_NOT_APPROVED")
+            approved.append(ApprovedSource(
+                INTEREST_SOURCE_ID, R20_SCOPE, entry["rights_ref"],
+            ))
+            continue
         if explore:
             if (set(entry) != {
                     "source_id", "scope", "rights", "rights_ref",
@@ -306,6 +335,14 @@ def parse_profile(raw, now: datetime, *, explore=False) -> ApprovedProfile:
             >= utc(profile.valid_until).timestamp()
         ):
             raise SupplyBlocked("EXPLORE_FOLLOWUP_TARGET_OR_WINDOW_INVALID")
+    if r20 and (
+        profile.environment != "lightsail"
+        or type(profile.r20_budget_id) is not str
+        or re.fullmatch(r"[a-f0-9]{64}", profile.r20_budget_id) is None
+        or profile.r20_mode not in ("probe", "supply")
+        or utc(profile.valid_until) > APPROVAL_END
+    ):
+        raise SupplyBlocked("R20_APPROVAL_INVALID")
     profile.validate_time(now)
     return profile
 
@@ -507,8 +544,22 @@ def _read_explore_profile():
         return parse_profile(_json(_bounded(stream)), now_utc(), explore=True)
 
 
+def _read_r20_profile():
+    with _root_file(CONTROL / "approval.json") as stream:
+        return parse_profile(_json(_bounded(stream)), now_utc(), r20=True)
+
+
 def _assert_current(profile: ApprovedProfile, snapshot: PersistableSnapshot):
     # Defense in depth; the shared control lock, not this read, orders revocation.
+    if type(profile) is R20Profile or type(snapshot) is R20InterestSnapshot:
+        if type(profile) is not R20Profile or type(snapshot) is not R20InterestSnapshot:
+            raise SupplyBlocked("R20_SCOPE_NOT_APPROVED")
+        # Only the separate protected R20 role path can satisfy this check.
+        from scripts.r20_supply_roles import assert_write_current
+
+        assert_write_current(profile, snapshot)
+        validate_snapshot_freshness(profile, snapshot, now_utc())
+        return
     if _read_profile() != profile:
         raise SupplyBlocked("APPROVAL_CHANGED")
     now = now_utc()
@@ -571,14 +622,16 @@ def _verify_session(conn: Connection, profile: ApprovedProfile, *, explore=False
     if ((database, account, role) != (profile.database, profile.current_user, None)
             or not isinstance(version, str) or "mariadb" not in version.lower()):
         raise SupplyBlocked("WRITER_SESSION_MISMATCH")
+    # MariaDB SHOW GRANTS includes PUBLIC-inherited privileges. Check
+    # PUBLIC first so its cause is not obscured by the direct-grant parser.
+    if conn.exec_driver_sql("SHOW GRANTS FOR PUBLIC").all():
+        raise SupplyBlocked("PUBLIC_GRANTS_PRESENT")
     check_table_grants(
         conn.exec_driver_sql("SHOW GRANTS").scalars().all(),
         profile.database, profile.current_user,
         related_articles=profile.related_articles_enabled,
         **({"explore": True} if explore else {}),
     )
-    if conn.exec_driver_sql("SHOW GRANTS FOR PUBLIC").all():
-        raise SupplyBlocked("PUBLIC_GRANTS_PRESENT")
     tables = ["categories", "trends", "trend_sources", "trend_category_map"]
     if profile.related_articles_enabled:
         tables.append("trend_related_articles")
@@ -600,6 +653,39 @@ def _verify_session(conn: Connection, profile: ApprovedProfile, *, explore=False
         raise SupplyBlocked("WRITER_STORAGE_MISMATCH")
 
 
+def _inspect_explore_game(conn, snapshot, legacy_rows):
+    """Reverse IGDB identity check. Never refresh or merge Explore data."""
+    from app.trend_collection.searchapi_explore_snapshot import PREFIX, source_url
+
+    match = re.fullmatch(r"igdb-game:([1-9][0-9]{0,19})", snapshot.external_id)
+    if match is None or snapshot.platform != "ETC":
+        raise SupplyBlocked("IGDB_IDENTITY_INVALID")
+    game = match[1]
+    rows = conn.execute(text(
+        "SELECT trend_id, external_id, source_key, source_url, source_title, "
+        "platform FROM trend_sources WHERE external_id LIKE :pattern LIMIT 2"
+    ), {"pattern": f"{PREFIX}%:igdb:{game}"}).all()
+    if not rows:
+        return False
+    if len(rows) != 1 or legacy_rows:
+        raise SupplyBlocked("CROSS_SUPPLIER_GAME_COLLISION")
+    trend_id, identity, key, url, title, platform = rows[0]
+    if (not isinstance(identity, str)
+            or re.fullmatch(
+                re.escape(PREFIX) + r"[a-f0-9]{64}:igdb:" + game, identity,
+            ) is None
+            or key != sha256(f"ETC:{identity}".encode()).hexdigest()
+            or url != source_url("GAME") or title is not None or platform != "ETC"):
+        raise SupplyBlocked("CROSS_SUPPLIER_GAME_COLLISION")
+    # Do not skip a separate title collision that points to a different row.
+    if conn.execute(text(
+        "SELECT trend_id FROM trends WHERE normalized_title = :title "
+        "AND trend_id <> :matched LIMIT 1"
+    ), {"title": snapshot.normalized_title, "matched": trend_id}).first():
+        raise SupplyBlocked("TITLE_COLLISION")
+    return True
+
+
 def inspect_snapshot(conn: Connection, snapshot: PersistableSnapshot) -> str:
     """Source-independent identity and key collision handling, including HIDDEN."""
     rows = conn.execute(text(
@@ -607,6 +693,10 @@ def inspect_snapshot(conn: Connection, snapshot: PersistableSnapshot) -> str:
         "AND (external_id = :external_id OR source_key = :source_key) LIMIT 2"
     ), {"platform": snapshot.platform, "external_id": snapshot.external_id,
         "source_key": snapshot.source_key}).all()
+    if type(snapshot) is PopularitySnapshot and _inspect_explore_game(
+        conn, snapshot, rows,
+    ):
+        return "SKIP_EXISTING_RELEASE"
     if rows:
         expected = [(snapshot.external_id, snapshot.source_key)]
         if [tuple(row) for row in rows] == expected:
@@ -649,13 +739,28 @@ def _insert_related_articles(
 
 
 def _record_writer_failure(
-    diagnostic: dict[str, str | int] | None, stage: str, exc: Exception,
+    diagnostic: dict[str, str | int] | None, stage: str, exc: Exception, *,
+    r20: bool = False,
 ) -> None:
-    """Report only a static stage and bounded driver error number."""
+    """Report static stage, bounded driver number and R20 session cause."""
     if diagnostic is None:
         return
     diagnostic.clear()
     diagnostic["reason"] = f"WRITER_{stage}_FAILED"
+    if (r20 and stage in {"SESSION", "SESSION_RECHECK"}
+            and isinstance(exc, (SupplyBlocked, IsolationError))
+            and len(exc.args) == 1 and type(exc.args[0]) is str
+            and exc.args[0] in r20_diagnostics.SESSION_CAUSES):
+        diagnostic["session_cause"] = exc.args[0]
+    if (r20 and stage == "CATEGORY_LOCK" and isinstance(exc, FixtureBlocked)
+            and len(exc.args) == 1 and type(exc.args[0]) is str
+            and exc.args[0] in r20_diagnostics.CATEGORY_CAUSES):
+        diagnostic["category_cause"] = exc.args[0]
+    if (r20 and stage in {"SNAPSHOT_RECHECK", "PRECOMMIT_CHECK"}
+            and isinstance(exc, SupplyBlocked)
+            and len(exc.args) == 1 and type(exc.args[0]) is str
+            and exc.args[0] in r20_diagnostics.APPROVAL_CAUSES):
+        diagnostic["approval_cause"] = exc.args[0]
     if isinstance(exc, DBAPIError):
         args = getattr(exc.orig, "args", ())
         if args and type(args[0]) is int and 1 <= args[0] <= 65535:
@@ -692,8 +797,10 @@ def _write(
                 raise SupplyBlocked("TRANSACTION_NOT_ACTIVE")
             # Parent and child locks stay in the same transaction until commit.
             stage = "CATEGORY_LOCK"
-            category_id = _category_id(conn, snapshot.parent_code, snapshot.child_name,
-                                       lock=True)
+            category_id = _category_id(
+                conn, snapshot.parent_code, snapshot.child_name, lock=True,
+                **({"detailed": True} if type(profile) is R20Profile else {}),
+            )
             stage = "DUPLICATE_CHECK"
             if inspect_snapshot(conn, snapshot) == "SKIP_EXISTING_RELEASE":
                 stage = "DUPLICATE_ROLLBACK"
@@ -726,7 +833,8 @@ def _write(
                 stage = "PRECOMMIT_CHECK"
                 _assert_current(profile, snapshot)
             except Exception as exc:
-                _record_writer_failure(diagnostic, stage, exc)
+                _record_writer_failure(diagnostic, stage, exc,
+                                       r20=type(profile) is R20Profile)
                 stage = "ROLLBACK"
                 conn.rollback()
                 state = "ROLLED_BACK"
@@ -737,12 +845,15 @@ def _write(
             stage = "CONNECTION_CLOSE"
     except Exception as exc:
         # Any error after claiming, including lost commit response, stops replay.
-        _record_writer_failure(diagnostic, stage, exc)
+        _record_writer_failure(diagnostic, stage, exc,
+                               r20=type(profile) is R20Profile)
         state, result = "COMMIT_UNKNOWN", "HOLD"
     finally:
         engine.dispose()
     if claimed:
         journal.finish(batch_id, digest, attempt, state)
+        if type(profile) is R20Profile and diagnostic is not None:
+            diagnostic["journal_state"] = state
     return result
 
 
