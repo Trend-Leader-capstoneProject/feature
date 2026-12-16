@@ -1,5 +1,9 @@
 # Trend Leader — 현재 작업 인수인계 (단일 갱신 문서)
 
+> **최우선 종료 인수인계 — 2026-12-15 KST (아래 기존 개발·운영 계획보다 우선)**
+> 졸업작품 보고서 제출 완료(사용자 보고), Feature Freeze 유지, Phase 1 클라우드 인프라 종료 완료(12/14~15). Lightsail 인스턴스·고정 IP 및 전용 자격증명 회수, 공급/재배포 금지 유지. 아래 과거 운영 승인·공급·산출물 제작 계획은 역사적 기록이며 재실행 권한이 아니다.
+> 종료 작업의 단일 상태 인덱스: [Trend_Leader_Resource_Cleanup_Handoff.md](Trend_Leader_Resource_Cleanup_Handoff.md). 현재 Phase 2 READY / LOCAL-01 READ_ONLY부터 재개한다. 상세 운영 종료 증거: [Lightsail Shutdown 2026-12-14](../operations/project-closure/Trend_Leader_Lightsail_Shutdown_2026-12-14.md). 후속 비용 확인 및 로컬 복사본 정리는 신규 인수인계 문서 기준. 기존 가이드라인·별도 승인 경계 유지.
+
 > 2026-12-05 KST | AI-Led Delivery Mode | 비상업 대학 졸업작품 시연 전용(재평가 종료 또는 늦어도 2026-12-15 23:59 KST까지).
 > 최근 통합 기준: PR #142 최종 제품 merge 0ee1cefae6b775a8181885296de5dca60d0f6b8e (dev, push CI 47063276782 success); #144 CD merge eaeb4e10fa2c013520a1656730175f7b5dfc8df2 (dev); #145 release workflow registration 6ddecf30b8f81de93ab0dd2f7e767a8ccf3abce6 (main); #146 helper merge 2b3c6a7c5876d98906fa4c1318f939af85419c3a (dev, push CI 47240692769 success). 최신 HEAD는 재개 시 조회한다. #147 NoCopy 보완 통합 및 CD helper e7fd042c 실제 적용 완료; 제품 release #2 유지.
 > 현재 작업: Lightsail CD-01~11 운영 준비 완료(2026-12-05 02:57 KST 사용자 실측 CD11_ELIGIBLE_NO_REQUESTS). 제품 0ee1cefa / backend 309 blobs, API cutover COMPLETED seq8, Supply Runtime·Service·최소 GRANT·자격증명 검증, WSL 승인 철회 및 초기 4 cycle/24 선예약·Journal10 보존, Lightsail 후속 Profile/State v2 발급(ordinal4, 추가0/12, Journal2), 실제 공급 실행 미승인, Timer disabled. 다음: 공급원 재검증 구현 4편에서 A-3 Slot5 사전 재확인 및 별도 실행 승인, 실제 공급/저장/조회 평가, 이후 B-3 Slot6. 초기 WSL 신규9/30·Refresh3·FOOD/GAME0, R14/R15 코드/CI 완료 및 실제 개선 미검증; Level2/L3-A 코드/CI 및 Android 사용자 Acceptance 이력 유지. 기존 R11 Pilot1 종료, R13/R16/L3-B/L3-C 보류, 이미지/기사 및 STEP10 최종 APK/Android OPEN, DEMO HIDDEN DML 별도 승인, WSL 데이터 이전 HOLD. 실제 잔여46 사용자 보고 및 시연 예비12 미승인, 승인 만료 12/15 23:59 KST 유지.
